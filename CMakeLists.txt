@@ -28,6 +28,14 @@ target_sources(larness
     PUBLIC
         FILE_SET CXX_MODULES FILES
             src/config.cppm
+            src/sys.cppm
+            src/json.cppm
+            src/llama_wrap.cppm
+            src/undo.cppm
+            src/search.cppm
+            src/memory.cppm
+            src/probe.cppm
+            src/shell.cppm
 )
 
 set_target_properties(larness PROPERTIES

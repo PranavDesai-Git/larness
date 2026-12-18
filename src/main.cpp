@@ -1,7 +1,16 @@
 import std;
 import config;
+import sys;
+import json;
+import llama_wrap;
+import undo;
+import search;
+import memory;
+import probe;
+import shell;
 
 int main() {
-    std::println("larness bootstrap: n_ctx={} threads={}", cfg::N_CTX, cfg::N_THREADS);
+    const auto env = probe::gather();
+    std::println("larness modules linked ok | distro={} | cwd={}", env.distro, env.cwd);
     return 0;
 }
