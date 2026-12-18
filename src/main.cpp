@@ -6,6 +6,7 @@ import undo;
 import memory;
 import llm;
 import agent;
+import tui;
 
 namespace {
 
@@ -13,37 +14,24 @@ void print_help() {
     std::println(
         "larness - minimal local C++26 agent harness\n"
         "Usage:\n"
-        "  larness                  Interactive $EDITOR loop\n"
+        "  larness                  Interactive idle-bar + $EDITOR loop\n"
         "  larness -p \"<prompt>\"    Run a single prompt and exit\n"
         "  larness \"<prompt>\"       Run a single prompt and exit\n"
         "  larness --undo           Undo the most recent turn (fast, no model load)\n"
         "  larness --probe          Print detected <system_env> and exit\n"
         "  larness --help           Show this help\n\n"
+        "Idle bar keys:\n"
+        "  Enter    Open $EDITOR to compose a prompt (empty/:cq cancels)\n"
+        "  u        Revert files touched in the last turn and drop from runs.bin\n"
+        "  g        Boost the last recorded run in memory\n"
+        "  r        Clear conversation history & KV cache (keeps system prompt)\n"
+        "  t        Toggle <think> reasoning display\n"
+        "  s        Show status banner\n"
+        "  ? / h    Show keybindings\n"
+        "  q        Exit larness\n\n"
         "Interactive $EDITOR slash commands:\n"
-        "  /undo    Revert files touched in the last turn and drop from runs.bin\n"
-        "  /good    Boost the last recorded run in memory\n"
-        "  /reset   Clear conversation history & KV cache (keeps system prompt)\n"
-        "  /status  Show model, KV usage, cwd, memory count, undo state\n"
-        "  /quit    Exit larness (empty editor buffer also exits)"
+        "  /undo /good /reset /status /help /quit"
     );
-}
-
-int run_fast_undo() {
-    undo::TurnJournal journal;
-    const auto last_turn = journal.last_undoable_turn();
-    auto undo_res = journal.undo_last_turn();
-    if (!undo_res) {
-        std::println(std::cerr, "error: {}", undo_res.error());
-        return 1;
-    }
-    if (last_turn) {
-        mem::RunStore store;
-        if (auto rm = store.remove_by_turn(*last_turn); !rm) {
-            std::println(std::cerr, "warning: {}", rm.error());
-        }
-    }
-    std::print("{}", *undo_res);
-    return 0;
 }
 
 std::string_view trim_sv(std::string_view sv) noexcept {
@@ -54,6 +42,76 @@ std::string_view trim_sv(std::string_view sv) noexcept {
         sv.remove_suffix(1);
     }
     return sv;
+}
+
+int run_fast_undo() {
+    undo::TurnJournal journal;
+    const auto last_turn = journal.last_undoable_turn();
+    auto undo_res = journal.undo_last_turn();
+    if (!undo_res) {
+        tui::print_error(undo_res.error());
+        return 1;
+    }
+    if (last_turn) {
+        mem::RunStore store;
+        if (auto rm = store.remove_by_turn(*last_turn); !rm) {
+            tui::print_warn(rm.error());
+        }
+    }
+    tui::print_info(trim_sv(*undo_res));
+    return 0;
+}
+
+std::optional<tui::Action> parse_slash_command(std::string_view cmd) noexcept {
+    if (cmd == "/quit" || cmd == "/exit") return tui::Action::Quit;
+    if (cmd == "/help") return tui::Action::Help;
+    if (cmd == "/status") return tui::Action::Status;
+    if (cmd == "/reset") return tui::Action::Reset;
+    if (cmd == "/good") return tui::Action::MarkGood;
+    if (cmd == "/undo") return tui::Action::Undo;
+    return std::nullopt;
+}
+
+// Returns false when the interactive loop should exit.
+bool run_non_editor_action(tui::Action act, agent::Agent& ag) {
+    switch (act) {
+    case tui::Action::Undo:
+        if (auto res = ag.undo_last_turn(); !res) {
+            tui::print_error(res.error());
+        } else {
+            tui::print_info(trim_sv(*res));
+        }
+        return true;
+    case tui::Action::MarkGood:
+        if (auto res = ag.mark_good(); !res) {
+            tui::print_error(res.error());
+        } else if (*res) {
+            tui::print_info("boosted last run in memory");
+        } else {
+            tui::print_info("no recorded runs in memory yet");
+        }
+        return true;
+    case tui::Action::Reset:
+        ag.reset_session();
+        tui::print_info("session reset (history & KV cache cleared)");
+        return true;
+    case tui::Action::ToggleThink:
+        ag.set_show_think(!ag.show_think());
+        tui::print_info(ag.show_think() ? "thinking display: on" : "thinking display: off");
+        return true;
+    case tui::Action::Status:
+        ag.print_banner();
+        return true;
+    case tui::Action::Help:
+        tui::print_help_bar();
+        return true;
+    case tui::Action::Quit:
+        tui::print_info("bye.");
+        return false;
+    case tui::Action::OpenEditor:
+        return true;
+    }
+    return true;
 }
 
 } // namespace
@@ -78,14 +136,14 @@ int main(int argc, char** argv) {
         }
         if (arg == "-p" || arg == "--prompt") {
             if (i + 1 >= argc) {
-                std::println(std::cerr, "error: {} requires an argument", arg);
+                tui::print_error(std::format("{} requires an argument", arg));
                 return 1;
             }
             one_shot_prompt = argv[++i];
             continue;
         }
         if (arg.starts_with('-')) {
-            std::println(std::cerr, "error: unknown flag '{}'", arg);
+            tui::print_error(std::format("unknown flag '{}'", arg));
             return 1;
         }
         if (!one_shot_prompt) {
@@ -96,85 +154,68 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::println(std::cerr, "loading model: {}", cfg::MODEL_PATH);
+    tui::Spinner spin("loading local 8B model...");
     auto engine_res = llm::Engine::load(cfg::MODEL_PATH, cfg::N_GPU_LAYERS);
     if (!engine_res) {
-        std::println(std::cerr, "error: {}", engine_res.error());
+        spin.stop();
+        tui::print_error(engine_res.error());
         return 1;
     }
 
     auto agent_res = agent::Agent::create(*engine_res);
     if (!agent_res) {
-        std::println(std::cerr, "error: {}", agent_res.error());
+        spin.stop();
+        tui::print_error(agent_res.error());
         return 1;
     }
+    spin.stop();
     auto& ag = **agent_res;
 
-    std::println(std::cerr, "{}", ag.status_line());
+    ag.print_banner();
 
     if (one_shot_prompt) {
         sys::clear_sigint();
-        auto reply = ag.run_turn(*one_shot_prompt);
-        std::println();
-        if (!reply) {
-            std::println(std::cerr, "error: {}", reply.error());
+        if (auto reply = ag.run_turn(*one_shot_prompt); !reply) {
+            tui::print_error(reply.error());
             return 1;
         }
         return 0;
     }
 
     while (true) {
-        const int next_turn = static_cast<int>(ag.turn_counter() + 1);
-        auto input_res = sys::open_editor_for_prompt(next_turn, ag.status_line());
-        if (!input_res) {
-            std::println(std::cerr, "editor error: {}", input_res.error());
-            return 1;
-        }
-
-        const std::string_view cmd = trim_sv(*input_res);
-        if (cmd.empty() || cmd == "/quit" || cmd == "/exit") {
-            std::println("bye.");
-            break;
-        }
-        if (cmd == "/help") {
-            print_help();
-            continue;
-        }
-        if (cmd == "/status") {
-            std::println("{}", ag.status_line());
-            continue;
-        }
-        if (cmd == "/reset") {
-            ag.reset_session();
-            std::println("session reset (history & KV cache cleared).");
-            continue;
-        }
-        if (cmd == "/good") {
-            auto res = ag.mark_good();
-            if (!res) {
-                std::println(std::cerr, "error: {}", res.error());
-            } else if (*res) {
-                std::println("boosted last run in memory.");
-            } else {
-                std::println("no recorded runs in memory yet.");
+        const tui::Action act = tui::wait_idle_action(
+            ag.show_think(), ag.has_undo(), ag.has_runs());
+        if (act != tui::Action::OpenEditor) {
+            if (!run_non_editor_action(act, ag)) {
+                break;
             }
             continue;
         }
-        if (cmd == "/undo") {
-            auto res = ag.undo_last_turn();
-            if (!res) {
-                std::println(std::cerr, "undo error: {}", res.error());
-            } else {
-                std::print("{}", *res);
+
+        auto input_res = sys::open_editor_for_prompt(
+            static_cast<int>(ag.turn_counter() + 1),
+            ag.status_line(),
+            ag.format_convo_markdown());
+        if (!input_res) {
+            tui::print_error(input_res.error());
+            continue;
+        }
+
+        const std::string_view cmd = trim_sv(*input_res);
+        if (cmd.empty()) {
+            tui::print_info("cancelled");
+            continue;
+        }
+        if (const auto slash = parse_slash_command(cmd)) {
+            if (!run_non_editor_action(*slash, ag)) {
+                break;
             }
             continue;
         }
 
         sys::clear_sigint();
-        auto reply = ag.run_turn(cmd);
-        std::println();
-        if (!reply) {
-            std::println(std::cerr, "error: {}", reply.error());
+        if (auto reply = ag.run_turn(cmd); !reply) {
+            tui::print_error(reply.error());
         }
     }
 

@@ -10,6 +10,7 @@ import memory;
 import shell;
 import llm;
 import tools;
+import tui;
 
 export namespace agent {
 
@@ -173,10 +174,11 @@ namespace {
     return std::nullopt;
 }
 
-[[nodiscard]] std::string strip_think_blocks(std::string_view sv) {
-    constexpr std::string_view open_tag = "<think>";
-    constexpr std::string_view close_tag = "</think>";
-
+[[nodiscard]] std::string strip_tag_blocks(
+    std::string_view sv,
+    std::string_view open_tag,
+    std::string_view close_tag)
+{
     std::string out;
     out.reserve(sv.size());
     std::size_t pos = 0;
@@ -194,6 +196,25 @@ namespace {
         pos = close_pos + close_tag.size();
     }
     return out;
+}
+
+[[nodiscard]] std::string strip_think_blocks(std::string_view sv) {
+    return strip_tag_blocks(sv, "<think>", "</think>");
+}
+
+[[nodiscard]] std::string_view strip_past_runs_prefix(std::string_view sv) noexcept {
+    constexpr std::string_view open_tag = "<past_successful_runs>";
+    constexpr std::string_view close_tag = "</past_successful_runs>";
+    sv = trim_ws(sv);
+    if (sv.starts_with(open_tag)) {
+        if (const std::size_t close_pos = sv.find(close_tag, open_tag.size());
+            close_pos != std::string_view::npos)
+        {
+            sv.remove_prefix(close_pos + close_tag.size());
+            sv = trim_ws(sv);
+        }
+    }
+    return sv;
 }
 
 [[nodiscard]] std::string truncate_utf8(std::string_view sv, std::size_t max_bytes) {
@@ -225,105 +246,112 @@ namespace {
     return std::format("{}({}) -> {}", tc.name, truncate_utf8(json::dump(tc.args), 80), ok ? "ok" : "err");
 }
 
-class ThinkStreamPrinter {
-public:
-    ThinkStreamPrinter() = default;
-    ThinkStreamPrinter(const ThinkStreamPrinter&) = delete;
-    ThinkStreamPrinter& operator=(const ThinkStreamPrinter&) = delete;
-
-    ~ThinkStreamPrinter() {
-        finish();
+[[nodiscard]] std::string summarize_tool_args(const json::Value& args) {
+    if (!args.is_object()) {
+        return {};
     }
-
-    void feed(std::string_view piece) {
-        if (piece.empty()) {
-            return;
-        }
-        pending_.append(piece);
-        if (drain(false)) {
-            std::cout.flush();
+    constexpr std::array<std::string_view, 7> priority_keys{
+        "pattern", "query", "url", "cmd", "role", "name", "path"
+    };
+    std::string raw;
+    for (std::string_view key : priority_keys) {
+        if (const auto val = args.get_str(key); val && !val->empty()) {
+            raw = std::string{*val};
+            break;
         }
     }
-
-    void finish() {
-        bool flushed = drain(true);
-        if (in_think_) {
-            std::print(std::cout, "\033[0m");
-            in_think_ = false;
-            printed_any_ = true;
-            flushed = true;
-        }
-        if (flushed) {
-            std::cout.flush();
+    if (raw.empty()) {
+        if (const auto* obj = args.as_object(); obj && !obj->empty()) {
+            raw = json::dump(args);
+        } else {
+            return {};
         }
     }
-
-    [[nodiscard]] bool printed_any() const noexcept {
-        return printed_any_;
-    }
-
-private:
-    static constexpr std::string_view OPEN_TAG = "<think>";
-    static constexpr std::string_view CLOSE_TAG = "</think>";
-
-    std::string pending_;
-    bool in_think_ = false;
-    bool printed_any_ = false;
-
-    void emit(std::string_view sv) {
-        if (!sv.empty()) {
-            std::print(std::cout, "{}", sv);
-            printed_any_ = true;
-        }
-    }
-
-    bool drain(bool flush_all) {
-        bool emitted = false;
-        std::size_t pos = 0;
-        while (pos < pending_.size()) {
-            const std::string_view rem = std::string_view{pending_}.substr(pos);
-            const std::size_t lt = rem.find('<');
-            if (lt == std::string_view::npos) {
-                emit(rem);
-                emitted = true;
-                pos = pending_.size();
-                break;
+    std::string collapsed;
+    collapsed.reserve(raw.size());
+    bool prev_ws = false;
+    for (char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!collapsed.empty() && !prev_ws) {
+                collapsed.push_back(' ');
             }
-            if (lt > 0) {
-                emit(rem.substr(0, lt));
-                emitted = true;
-                pos += lt;
-                continue;
-            }
+            prev_ws = true;
+        } else {
+            collapsed.push_back(c);
+            prev_ws = false;
+        }
+    }
+    while (!collapsed.empty() && collapsed.back() == ' ') {
+        collapsed.pop_back();
+    }
+    return truncate_utf8(collapsed, 60);
+}
 
-            const std::string_view tag = in_think_ ? CLOSE_TAG : OPEN_TAG;
-            if (rem.starts_with(tag)) {
-                if (in_think_) {
-                    emit(CLOSE_TAG);
-                    emit("\033[0m");
-                    in_think_ = false;
+[[nodiscard]] std::string format_bytes_concise(std::size_t n) {
+    if (n < 1024) {
+        return std::format("{} bytes", n);
+    }
+    if (n < 1024ULL * 1024ULL) {
+        return std::format("{:.1f} KB", static_cast<double>(n) / 1024.0);
+    }
+    return std::format("{:.1f} MB", static_cast<double>(n) / (1024.0 * 1024.0));
+}
+
+[[nodiscard]] std::string extract_nvim_short(std::string_view nvim_ver) {
+    nvim_ver = trim_ws(nvim_ver);
+    if (nvim_ver.empty()) {
+        return {};
+    }
+    for (std::size_t i = 0; i < nvim_ver.size(); ++i) {
+        if (nvim_ver[i] >= '0' && nvim_ver[i] <= '9') {
+            std::size_t j = i;
+            int dots = 0;
+            while (j < nvim_ver.size()) {
+                const char c = nvim_ver[j];
+                if (c >= '0' && c <= '9') {
+                    ++j;
+                } else if (c == '.' && dots == 0) {
+                    ++dots;
+                    ++j;
                 } else {
-                    emit("\033[2m");
-                    emit(OPEN_TAG);
-                    in_think_ = true;
+                    break;
                 }
-                emitted = true;
-                pos += tag.size();
-                continue;
             }
-
-            if (!flush_all && tag.starts_with(rem)) {
-                break;
+            if (j > i && nvim_ver[j - 1] != '.') {
+                return std::format("nvim {}", nvim_ver.substr(i, j - i));
             }
-
-            emit("<");
-            emitted = true;
-            ++pos;
+            break;
         }
-        pending_.erase(0, pos);
-        return emitted;
     }
-};
+    return "nvim";
+}
+
+[[nodiscard]] std::optional<std::pair<std::string, std::string>> parse_tool_response_payload(
+    std::string_view raw)
+{
+    constexpr std::string_view open_tag = "<tool_response>";
+    constexpr std::string_view close_tag = "</tool_response>";
+    std::string_view sv = trim_ws(raw);
+    if (sv.starts_with(open_tag)) {
+        sv.remove_prefix(open_tag.size());
+        if (const std::size_t close_pos = sv.rfind(close_tag); close_pos != std::string_view::npos) {
+            sv = sv.substr(0, close_pos);
+        }
+    }
+    sv = trim_ws(sv);
+    auto parsed = json::parse(sv);
+    if (!parsed || !parsed->is_object()) {
+        return std::nullopt;
+    }
+    std::string name = std::string{parsed->get_str("name").value_or("tool")};
+    std::string result;
+    if (const auto res_str = parsed->get_str("result")) {
+        result = std::string{*res_str};
+    } else if (const auto* res_val = parsed->get("result")) {
+        result = json::dump(*res_val);
+    }
+    return std::pair{std::move(name), std::move(result)};
+}
 
 } // namespace
 
@@ -489,6 +517,7 @@ public:
             user_msg = std::string{user_prompt};
         }
         session_.append_message("user", std::move(user_msg));
+        tui::print_user_prompt(user_prompt);
 
         std::string tool_trace;
         for (std::size_t iter = 0; iter < cfg::MAX_TOOL_ITERS; ++iter) {
@@ -520,8 +549,15 @@ public:
                 if (auto add_res = memory_.add(std::move(rec))) {
                     last_recorded_turn_ = turn_counter_;
                 } else {
-                    std::println(std::cerr, "[warn] failed to record run memory: {}", add_res.error());
+                    tui::print_warn(std::format("failed to record run memory: {}", add_res.error()));
                 }
+                using kv_t = decltype(session_.kv_used());
+                tui::print_turn_footer(
+                    static_cast<std::uint32_t>(std::max<kv_t>(0, session_.kv_used())),
+                    session_.n_ctx(),
+                    session_.last_tok_per_sec(),
+                    undo_.touched_count(),
+                    undo_.last_undoable_turn());
                 return *reply_res;
             }
 
@@ -535,7 +571,7 @@ public:
             };
 
             for (const auto& tc : calls) {
-                auto exec_res = execute_tool_call(session_, tc, subagent_cb, "tool", stoken);
+                auto exec_res = execute_tool_call(session_, tc, subagent_cb, stoken);
                 if (!tool_trace.empty()) {
                     tool_trace.append("; ");
                 }
@@ -584,18 +620,32 @@ public:
             llm::Session& session;
             tools::Registry& tools;
             std::size_t& depth;
+            std::string_view role;
             llm::SessionFrame frame;
             bool trace_popped = false;
+            bool end_printed = true;
 
             StackFrameGuard(
                 llm::Session& s,
                 tools::Registry& t,
                 std::size_t& d,
+                std::string_view r,
                 llm::SessionFrame f) noexcept
-                : session(s), tools(t), depth(d), frame(std::move(f)) {}
+                : session(s), tools(t), depth(d), role(r), frame(std::move(f)) {}
 
             StackFrameGuard(const StackFrameGuard&) = delete;
             StackFrameGuard& operator=(const StackFrameGuard&) = delete;
+
+            void mark_started() noexcept {
+                end_printed = false;
+            }
+
+            void print_end(std::string_view result) {
+                if (!end_printed) {
+                    end_printed = true;
+                    tui::print_subagent_end(role, depth, result);
+                }
+            }
 
             [[nodiscard]] tools::FrameTrace pop_trace() {
                 if (trace_popped) {
@@ -606,6 +656,10 @@ public:
             }
 
             ~StackFrameGuard() {
+                if (!end_printed) {
+                    tui::print_subagent_end(role, depth, "[failure]\nSubagent interrupted.");
+                    end_printed = true;
+                }
                 if (!trace_popped) {
                     (void)tools.pop_trace();
                     trace_popped = true;
@@ -619,7 +673,7 @@ public:
 
         tools_.push_trace();
         ++subagent_depth_;
-        StackFrameGuard frame_guard{session_, tools_, subagent_depth_, std::move(*frame_res)};
+        StackFrameGuard frame_guard{session_, tools_, subagent_depth_, role, std::move(*frame_res)};
 
         const std::string_view depth_rule = (subagent_depth_ < cfg::MAX_SUBAGENT_DEPTH)
             ? "You may delegate focused subtasks with spawn_subagent if needed, or solve directly."
@@ -641,9 +695,9 @@ public:
             tools::definitions_prompt()));
         session_.append_message("user", std::string{prompt});
 
-        std::println(std::cout, "\n[subagent: {} (depth {})]", role, subagent_depth_);
+        tui::print_subagent_start(role, subagent_depth_);
+        frame_guard.mark_started();
 
-        const std::string log_tag = std::format("subagent:{}", role);
         auto subagent_cb = [this, &stoken](std::string_view r, std::string_view p)
             -> std::expected<std::string, std::string> {
             return run_subagent(r, p, stoken);
@@ -659,6 +713,7 @@ public:
                 if (sys::sigint_requested() || stoken.stop_requested()) {
                     return std::unexpected("Subagent interrupted");
                 }
+                frame_guard.print_end(std::format("[failure]\n{}", reply_res.error()));
                 return std::unexpected(std::move(reply_res.error()));
             }
 
@@ -668,7 +723,9 @@ public:
                     return std::unexpected("Subagent interrupted");
                 }
                 const auto trace = frame_guard.pop_trace();
-                return normalize_subagent_result(*reply_res, false, false, trace.format_footer());
+                std::string out = normalize_subagent_result(*reply_res, false, false, trace.format_footer());
+                frame_guard.print_end(out);
+                return out;
             }
 
             if (sys::sigint_requested() || stoken.stop_requested()) {
@@ -676,7 +733,7 @@ public:
             }
 
             for (const auto& tc : calls) {
-                (void)execute_tool_call(session_, tc, subagent_cb, log_tag, stoken);
+                (void)execute_tool_call(session_, tc, subagent_cb, stoken);
                 if (sys::sigint_requested() || stoken.stop_requested()) {
                     return std::unexpected("Subagent interrupted");
                 }
@@ -684,7 +741,9 @@ public:
         }
 
         const auto trace = frame_guard.pop_trace();
-        return normalize_subagent_result("", true, false, trace.format_footer());
+        std::string out = normalize_subagent_result("", true, false, trace.format_footer());
+        frame_guard.print_end(out);
+        return out;
     }
 
     [[nodiscard]] std::expected<std::string, std::string> undo_last_turn() {
@@ -726,6 +785,99 @@ public:
             undo_str);
     }
 
+    void set_show_think(bool v) noexcept {
+        show_think_ = v;
+    }
+
+    [[nodiscard]] bool show_think() const noexcept {
+        return show_think_;
+    }
+
+    void print_banner() const {
+        const std::string info = engine_.model_info();
+        std::string_view model_name = info;
+        std::string_view model_size;
+        if (const std::size_t lp = info.rfind(" ("); lp != std::string::npos && info.ends_with(')')) {
+            model_name = std::string_view{info}.substr(0, lp);
+            model_size = std::string_view{info}.substr(lp + 2, info.size() - lp - 3);
+        }
+
+        const std::string nvim_short = extract_nvim_short(env_.nvim_version);
+        using kv_t = decltype(session_.kv_used());
+        tui::print_banner(
+            model_name,
+            model_size,
+            env_.distro,
+            env_.pkg_manager,
+            nvim_short,
+            shell_.cwd().string(),
+            static_cast<std::uint32_t>(std::max<kv_t>(0, session_.kv_used())),
+            session_.n_ctx(),
+            memory_.size(),
+            undo_.last_undoable_turn());
+    }
+
+    [[nodiscard]] bool has_undo() const noexcept {
+        return undo_.last_undoable_turn().has_value();
+    }
+
+    [[nodiscard]] bool has_runs() const noexcept {
+        return memory_.size() > 0;
+    }
+
+    [[nodiscard]] std::string format_convo_markdown() const {
+        std::string out;
+        auto append_section = [&](std::string_view header, std::string_view body) {
+            if (!out.empty()) {
+                out.push_back('\n');
+            }
+            out.append(header);
+            out.append("\n\n");
+            out.append(body);
+            out.push_back('\n');
+        };
+
+        for (const auto& msg : session_.history()) {
+            if (msg.role == "system") {
+                continue;
+            }
+            if (msg.role == "user") {
+                const std::string_view body = strip_past_runs_prefix(msg.content);
+                if (!body.empty()) {
+                    append_section("## you", body);
+                }
+                continue;
+            }
+            if (msg.role == "assistant") {
+                std::string cleaned = show_think_
+                    ? std::string{msg.content}
+                    : strip_think_blocks(msg.content);
+                cleaned = strip_tag_blocks(cleaned, "<tool_call>", "</tool_call>");
+                const std::string_view body = trim_ws(cleaned);
+                if (!body.empty()) {
+                    append_section("## larness", body);
+                }
+                continue;
+            }
+            if (msg.role == "tool") {
+                std::string tool_name = "tool";
+                std::string result_text;
+                if (const auto parsed = parse_tool_response_payload(msg.content)) {
+                    tool_name = parsed->first;
+                    result_text = parsed->second;
+                } else {
+                    result_text = std::string{trim_ws(msg.content)};
+                }
+                const std::string truncated = truncate_utf8(trim_ws(result_text), 600);
+                const std::string_view fence = truncated.contains("```") ? "~~~~" : "```";
+                const std::string header = std::format("### tool: {}", tool_name);
+                const std::string body = std::format("{}text\n{}\n{}", fence, truncated, fence);
+                append_section(header, body);
+            }
+        }
+        return out;
+    }
+
     [[nodiscard]] const probe::SystemInfo& env() const noexcept {
         return env_;
     }
@@ -750,20 +902,12 @@ private:
     [[nodiscard]] std::expected<std::string, std::string> generate_streamed_reply(
         std::stop_token stoken)
     {
-        std::expected<std::string, std::string> reply_res = std::unexpected(std::string{});
-        bool printed_any = false;
-        {
-            ThinkStreamPrinter printer;
-            reply_res = session_.generate_reply(
-                [&printer](std::string_view tok) { printer.feed(tok); },
-                cfg::MAX_GEN_TOKENS,
-                stoken);
-            printed_any = printer.printed_any();
-            printer.finish();
-        }
-        if (printed_any) {
-            std::println(std::cout, "");
-        }
+        tui::AssistantRenderer renderer(show_think_, subagent_depth_);
+        auto reply_res = session_.generate_reply(
+            [&renderer](std::string_view tok) { renderer.feed(tok); },
+            cfg::MAX_GEN_TOKENS,
+            stoken);
+        renderer.finish();
         return reply_res;
     }
 
@@ -771,13 +915,21 @@ private:
         llm::Session& session,
         const ParsedToolCall& tc,
         tools::SubagentFn subagent_fn,
-        std::string_view log_tag,
         std::stop_token stoken)
     {
         auto exec_res = tools_.execute(tc.name, tc.args, subagent_fn, stoken);
-        const std::size_t bytes = exec_res ? exec_res->size() : exec_res.error().size();
-        std::println(std::cout, "[{}] {} -> {} ({} bytes)",
-                     log_tag, tc.name, exec_res ? "ok" : "err", bytes);
+        const std::string arg_summary = summarize_tool_args(tc.args);
+        const std::string res_summary = exec_res
+            ? format_bytes_concise(exec_res->size())
+            : exec_res.error();
+        tui::print_tool_call(tc.name, arg_summary, exec_res.has_value(), res_summary, subagent_depth_);
+        if (tc.name == "edit_file" && exec_res.has_value()) {
+            const auto old_s = tc.args.get_str("old_text");
+            const auto new_s = tc.args.get_str("new_text");
+            if (old_s && new_s) {
+                tui::print_diff_preview(*old_s, *new_s, 8, subagent_depth_);
+            }
+        }
 
         json::Object resp_obj;
         resp_obj.emplace_back("name", json::Value{tc.name});
@@ -805,6 +957,7 @@ private:
     std::size_t subagent_depth_{0};
     std::uint64_t frame_seq_{0};
     std::uint64_t frame_nonce_{0};
+    bool show_think_{false};
 };
 
 } // namespace agent
