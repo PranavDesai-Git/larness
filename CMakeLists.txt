@@ -51,15 +51,33 @@ target_link_libraries(larness_core PUBLIC
     stdc++exp
 )
 
-add_executable(larness
-    src/main.cpp
-)
-target_sources(larness
+add_library(larness_agent STATIC)
+target_sources(larness_agent
     PUBLIC
         FILE_SET CXX_MODULES FILES
             src/llama_wrap.cppm
             src/llm.cppm
             src/agent.cppm
+)
+set_target_properties(larness_agent PROPERTIES
+    CXX_STANDARD 26
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_MODULE_STD ON
+)
+target_compile_options(larness_agent PRIVATE
+    -fcontracts
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+target_link_libraries(larness_agent PUBLIC
+    larness_core
+    llama
+)
+
+add_executable(larness
+    src/main.cpp
 )
 set_target_properties(larness PROPERTIES
     CXX_STANDARD 26
@@ -74,8 +92,7 @@ target_compile_options(larness PRIVATE
     -Wpedantic
 )
 target_link_libraries(larness PRIVATE
-    larness_core
-    llama
+    larness_agent
 )
 
 enable_testing()
@@ -98,3 +115,23 @@ target_link_libraries(larness_tests PRIVATE
     larness_core
 )
 add_test(NAME larness_unit_tests COMMAND larness_tests)
+
+add_executable(larness_agent_tests
+    tests/test_agent.cpp
+)
+set_target_properties(larness_agent_tests PROPERTIES
+    CXX_STANDARD 26
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_MODULE_STD ON
+)
+target_compile_options(larness_agent_tests PRIVATE
+    -fcontracts
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+target_link_libraries(larness_agent_tests PRIVATE
+    larness_agent
+)
+add_test(NAME larness_agent_protocol_tests COMMAND larness_agent_tests)
