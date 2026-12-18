@@ -212,6 +212,9 @@ public:
         return pmax < 0 ? lw::Pos{0} : pmax + 1;
     }
 
+    [[nodiscard]] std::size_t last_gen_tokens() const noexcept { return last_gen_tokens_; }
+    [[nodiscard]] double last_tok_per_sec() const noexcept { return last_tok_per_sec_; }
+
     /// Generates the next assistant reply, streaming tokens via `on_token`, and appends it to history.
     std::expected<std::string, std::string> generate_reply(
         std::function_ref<void(std::string_view)> on_token,
@@ -223,6 +226,9 @@ public:
         pre(max_tokens >= 0)
     {
         contract_assert(model_->raw() != nullptr);
+
+        last_gen_tokens_ = 0;
+        last_tok_per_sec_ = 0.0;
 
         std::string formatted = format_messages(*model_, history_);
         auto tok_res = lw::tokenize(*model_, formatted, true, true);
@@ -306,6 +312,9 @@ public:
         }
         cached_tokens_ = std::move(prompt_tokens);
 
+        const auto gen_start = std::chrono::steady_clock::now();
+        std::size_t gen_tokens = 0;
+
         std::string reply;
         lw::Pos cur_pos = static_cast<lw::Pos>(cached_tokens_.size());
         const lw::Pos max_pos = static_cast<lw::Pos>(ctx_cap - 2);
@@ -330,6 +339,8 @@ public:
                 break;
             }
 
+            ++gen_tokens;
+
             if (!piece.empty()) {
                 on_token(piece);
                 reply += piece;
@@ -349,6 +360,11 @@ public:
             cached_tokens_.push_back(tok);
             ++cur_pos;
         }
+
+        const auto gen_end = std::chrono::steady_clock::now();
+        const double elapsed_sec = std::chrono::duration<double>(gen_end - gen_start).count();
+        last_gen_tokens_ = gen_tokens;
+        last_tok_per_sec_ = elapsed_sec > 1e-6 ? static_cast<double>(gen_tokens) / elapsed_sec : 0.0;
 
         if (interrupted) {
             if (reply.empty()) {
@@ -395,6 +411,8 @@ private:
     lw::Sampler sampler_;
     std::vector<Message> history_;
     std::vector<lw::Token> cached_tokens_;
+    std::size_t last_gen_tokens_{0};
+    double last_tok_per_sec_{0.0};
 };
 
 } // namespace llm

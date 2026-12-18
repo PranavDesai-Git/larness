@@ -233,6 +233,205 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
+class RawTtyGuard {
+public:
+    explicit RawTtyGuard(int fd) noexcept : fd_(fd) {
+        if (fd_ >= 0 && ::tcgetattr(fd_, &saved_) == 0) {
+            struct termios raw = saved_;
+            raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
+            raw.c_cc[VMIN] = 1;
+            raw.c_cc[VTIME] = 0;
+            if (::tcsetattr(fd_, TCSANOW, &raw) == 0) {
+                active_ = true;
+            }
+        }
+    }
+
+    RawTtyGuard(const RawTtyGuard&) = delete;
+    RawTtyGuard& operator=(const RawTtyGuard&) = delete;
+
+    ~RawTtyGuard() {
+        restore();
+    }
+
+    void restore() noexcept {
+        if (active_) {
+            ::tcsetattr(fd_, TCSANOW, &saved_);
+            active_ = false;
+        }
+    }
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+
+private:
+    int fd_ = -1;
+    struct termios saved_{};
+    bool active_ = false;
+};
+
+std::size_t utf8_codepoint_count(std::string_view sv) noexcept {
+    std::size_t count = 0;
+    for (unsigned char c : sv) {
+        if ((c & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::vector<std::string> sanitize_and_wrap_cmd(std::string_view cmd, std::size_t max_cols) {
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos <= cmd.size()) {
+        const auto nl = cmd.find('\n', pos);
+        const std::string_view raw_line =
+            (nl == std::string_view::npos) ? cmd.substr(pos) : cmd.substr(pos, nl - pos);
+
+        std::string sanitized;
+        sanitized.reserve(raw_line.size());
+        for (unsigned char ch : raw_line) {
+            if (ch == '\r') {
+                continue;
+            }
+            if (ch == '\t') {
+                sanitized += "  ";
+            } else if (ch < 0x20u || ch == 0x7Fu) {
+                sanitized.push_back('?');
+            } else {
+                sanitized.push_back(static_cast<char>(ch));
+            }
+        }
+
+        if (sanitized.empty()) {
+            lines.emplace_back();
+        } else {
+            std::size_t idx = 0;
+            while (idx < sanitized.size()) {
+                std::size_t cols = 0;
+                std::size_t end = idx;
+                while (end < sanitized.size()) {
+                    const auto b = static_cast<unsigned char>(sanitized[end]);
+                    std::size_t cp_len = 1;
+                    if ((b & 0xE0u) == 0xC0u) {
+                        cp_len = 2;
+                    } else if ((b & 0xF0u) == 0xE0u) {
+                        cp_len = 3;
+                    } else if ((b & 0xF8u) == 0xF0u) {
+                        cp_len = 4;
+                    }
+                    cp_len = std::min(cp_len, sanitized.size() - end);
+                    if (cols + 1 > max_cols && end > idx) {
+                        break;
+                    }
+                    end += cp_len;
+                    ++cols;
+                }
+                lines.emplace_back(sanitized.substr(idx, end - idx));
+                idx = end;
+            }
+        }
+
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if (lines.empty()) {
+        lines.emplace_back();
+    }
+    return lines;
+}
+
+void append_repeat(std::string& dst, std::string_view unit, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        dst.append(unit);
+    }
+}
+
+std::string format_approval_box(std::string_view cmd, bool allow_session_cache, bool use_color) {
+    constexpr std::string_view warn_plain = "! Warning: sudo/rm/pacman/dd command — always prompts";
+    constexpr std::size_t warn_cols = 53;
+    constexpr std::size_t min_inner_cols = 58;
+    constexpr std::size_t max_inner_cols = 96;
+
+    const auto cmd_lines = sanitize_and_wrap_cmd(cmd, max_inner_cols - 2);
+    std::size_t widest = allow_session_cache ? 0 : warn_cols;
+    for (const auto& line : cmd_lines) {
+        widest = std::max(widest, utf8_codepoint_count(line));
+    }
+    const std::size_t inner_cols = std::clamp(widest + 2, min_inner_cols, max_inner_cols);
+
+    const std::string_view border_col = !use_color ? "" : (allow_session_cache ? "\033[33m" : "\033[31m");
+    const std::string_view title_col = !use_color ? "" : (allow_session_cache ? "\033[1;33m" : "\033[1;31m");
+    const std::string_view bold = use_color ? "\033[1m" : "";
+    const std::string_view reset = use_color ? "\033[0m" : "";
+
+    std::string box;
+    box.reserve(512);
+
+    // Top border: "─ Command Approval " is 19 display columns.
+    constexpr std::size_t header_cols = 19;
+    box.push_back('\n');
+    box.append(border_col).append("╭─ ").append(title_col).append("Command Approval").append(reset);
+    box.append(border_col).push_back(' ');
+    append_repeat(box, "─", inner_cols - header_cols);
+    box.append("╮").append(reset).push_back('\n');
+
+    for (const auto& line : cmd_lines) {
+        const std::size_t cols = utf8_codepoint_count(line);
+        const std::size_t pad = (inner_cols >= cols + 2) ? (inner_cols - cols - 2) : 0;
+        box.append(border_col).append("│").append(reset).push_back(' ');
+        box.append(bold).append(line).append(reset);
+        box.append(pad + 1, ' ');
+        box.append(border_col).append("│").append(reset).push_back('\n');
+    }
+
+    if (!allow_session_cache) {
+        const std::size_t pad = (inner_cols >= warn_cols + 2) ? (inner_cols - warn_cols - 2) : 0;
+        box.append(border_col).append("│").append(reset).push_back(' ');
+        if (use_color) {
+            box.append("\033[33m! Warning: \033[1;31msudo/rm/pacman/dd\033[0;33m command — always prompts\033[0m");
+        } else {
+            box.append(warn_plain);
+        }
+        box.append(pad + 1, ' ');
+        box.append(border_col).append("│").append(reset).push_back('\n');
+    }
+
+    box.append(border_col).append("╰");
+    append_repeat(box, "─", inner_cols);
+    box.append("╯").append(reset).push_back('\n');
+
+    if (use_color) {
+        if (allow_session_cache) {
+            box += "  \033[1;32m[y]\033[0mes · \033[1;31m[n]\033[0mo · "
+                   "\033[1;33m[a]\033[0mllow session · \033[1;31m[d]\033[0misallow session "
+                   "\033[2m(Enter=no)\033[0m: ";
+        } else {
+            box += "  \033[1;32m[y]\033[0mes · \033[1;31m[n]\033[0mo · "
+                   "\033[1;31m[d]\033[0misallow session \033[2m(Enter=no)\033[0m: ";
+        }
+    } else if (allow_session_cache) {
+        box += "  [y]es · [n]o · [a]llow session · [d]isallow session (Enter=no): ";
+    } else {
+        box += "  [y]es · [n]o · [d]isallow session (Enter=no): ";
+    }
+    return box;
+}
+
+void drain_escape_sequence(int fd) noexcept {
+    char discard = '\0';
+    for (;;) {
+        struct pollfd pfd{fd, POLLIN, 0};
+        if (::poll(&pfd, 1, 20) <= 0 || (pfd.revents & POLLIN) == 0) {
+            break;
+        }
+        if (::read(fd, &discard, 1) <= 0) {
+            break;
+        }
+    }
+}
+
 struct ChildExecError {
     int stage = 0; // 1 = chdir, 2 = execvp
     int err = 0;
@@ -630,6 +829,36 @@ std::expected<CmdResult, std::string> run_shell_captured(
         argv, cwd, stream_to_tty, idle_timeout_sec, max_capture_bytes, inherit_tty_stdin, std::move(stoken));
 }
 
+inline constexpr std::string_view PROMPT_SENTINEL =
+    "<!-- ✄ larness: write prompt above · everything below is ignored (empty or :cq cancels) -->";
+
+[[nodiscard]] std::string extract_prompt_above_sentinel(std::string_view raw_buffer) {
+    const auto sentinel_pos = raw_buffer.find(PROMPT_SENTINEL);
+    const std::string_view above =
+        (sentinel_pos == std::string_view::npos) ? raw_buffer : raw_buffer.substr(0, sentinel_pos);
+
+    std::string filtered;
+    filtered.reserve(above.size());
+    std::size_t pos = 0;
+    while (pos < above.size()) {
+        const auto nl = above.find('\n', pos);
+        const std::string_view line =
+            (nl == std::string_view::npos) ? above.substr(pos) : above.substr(pos, nl - pos);
+        if (!trim_ascii(line).starts_with('#')) {
+            filtered.append(line);
+            if (nl != std::string_view::npos) {
+                filtered.push_back('\n');
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+
+    return std::string{trim_ascii(filtered)};
+}
+
 std::expected<Approval, std::string> prompt_tty_approval(std::string_view cmd, bool allow_session_cache) {
     UniqueFd tty{::open("/dev/tty", O_RDWR)};
     if (!tty) {
@@ -638,23 +867,67 @@ std::expected<Approval, std::string> prompt_tty_approval(std::string_view cmd, b
     set_cloexec(tty.get());
     ::tcflush(tty.get(), TCIFLUSH);
 
-    std::string box = "\n┌─ Command Approval ───────────────────────────────────\n│ ";
-    for (char ch : cmd) {
-        box.push_back(ch);
-        if (ch == '\n') {
-            box += "│ ";
-        }
-    }
-    box.push_back('\n');
-    if (allow_session_cache) {
-        box += "└─ [y]es / [n]o / [a]llow session / [d]isallow session: ";
-    } else {
-        box += "│ (sudo/destructive cmds always prompt)\n";
-        box += "└─ [y]es / [n]o / [d]isallow session: ";
-    }
-
+    const bool is_tty = (::isatty(tty.get()) == 1);
+    const std::string box = format_approval_box(cmd, allow_session_cache, is_tty);
     if (!write_all(tty.get(), box)) {
         return std::unexpected(std::format("write /dev/tty failed: {}", std::strerror(errno)));
+    }
+
+    if (is_tty) {
+        RawTtyGuard raw_guard{tty.get()};
+        if (raw_guard.active()) {
+            for (;;) {
+                char ch = '\0';
+                const ssize_t n = ::read(tty.get(), &ch, 1);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        if (sigint_requested()) {
+                            write_all(tty.get(), "\n");
+                            return Approval::Deny;
+                        }
+                        continue;
+                    }
+                    return std::unexpected(std::format("read /dev/tty failed: {}", std::strerror(errno)));
+                }
+                if (n == 0) {
+                    write_all(tty.get(), "\n");
+                    return Approval::Deny;
+                }
+                if (ch == '\n' || ch == '\r' || ch == 0x03 || ch == 0x04) {
+                    write_all(tty.get(), "\n");
+                    return Approval::Deny;
+                }
+                if (ch == '\033') {
+                    drain_escape_sequence(tty.get());
+                    continue;
+                }
+                if (ch == 'y' || ch == 'Y') {
+                    write_all(tty.get(), "y\n");
+                    return Approval::Once;
+                }
+                if (ch == 'n' || ch == 'N') {
+                    write_all(tty.get(), "n\n");
+                    return Approval::Deny;
+                }
+                if (ch == 'd' || ch == 'D') {
+                    write_all(tty.get(), "d\n");
+                    return Approval::DenySession;
+                }
+                if (ch == 'a' || ch == 'A') {
+                    if (allow_session_cache) {
+                        write_all(tty.get(), "a\n");
+                        return Approval::AllowSession;
+                    }
+                    write_all(tty.get(), "\n  Session allow disabled for sudo/destructive cmds. Choice [y/n/d]: ");
+                    continue;
+                }
+                write_all(
+                    tty.get(),
+                    allow_session_cache
+                        ? "\n  Invalid choice. Press [y]es, [n]o, [a]llow session, or [d]isallow session: "
+                        : "\n  Invalid choice. Press [y]es, [n]o, or [d]isallow session: ");
+            }
+        }
     }
 
     for (;;) {
@@ -710,7 +983,10 @@ std::expected<Approval, std::string> prompt_tty_approval(std::string_view cmd, b
     }
 }
 
-std::expected<std::string, std::string> open_editor_for_prompt(const int turn_num, std::string_view status_hint)
+std::expected<std::string, std::string> open_editor_for_prompt(
+    const int turn_num,
+    std::string_view status_hint,
+    std::string_view convo_markdown = {})
     pre(turn_num >= 0)
 {
     std::string tmpl = "/tmp/larness_prompt_XXXXXX.md";
@@ -724,9 +1000,11 @@ std::expected<std::string, std::string> open_editor_for_prompt(const int turn_nu
     }};
 
     std::string initial = "\n";
-    initial += std::format("# larness turn {} — write prompt above, save & quit (:wq).\n", turn_num);
+    initial.append(PROMPT_SENTINEL);
+    initial.push_back('\n');
+    initial += std::format("# Turn {}", turn_num);
     if (!status_hint.empty()) {
-        initial += "# ";
+        initial += " · ";
         for (std::size_t i = 0; i < status_hint.size(); ++i) {
             const char ch = status_hint[i];
             initial.push_back(ch);
@@ -737,8 +1015,16 @@ std::expected<std::string, std::string> open_editor_for_prompt(const int turn_nu
         if (status_hint.back() != '\n') {
             initial.push_back('\n');
         }
+    } else {
+        initial.push_back('\n');
     }
-    initial += "# Lines starting with '#' are ignored.\n";
+    if (!convo_markdown.empty()) {
+        initial.push_back('\n');
+        initial.append(convo_markdown);
+        if (convo_markdown.back() != '\n') {
+            initial.push_back('\n');
+        }
+    }
 
     if (!write_all(fd.get(), initial)) {
         return std::unexpected(std::format("write temp prompt failed: {}", std::strerror(errno)));
@@ -776,7 +1062,7 @@ std::expected<std::string, std::string> open_editor_for_prompt(const int turn_nu
         return std::unexpected(std::move(ed_res.error()));
     }
     if (*ed_res != 0) {
-        return std::unexpected(std::format("editor exited with status {}", *ed_res));
+        return std::string{};
     }
 
     UniqueFd rfd{::open(tmpl.c_str(), O_RDONLY)};
@@ -797,28 +1083,7 @@ std::expected<std::string, std::string> open_editor_for_prompt(const int turn_nu
         }
     }
 
-    std::string filtered;
-    filtered.reserve(raw.size());
-    std::string_view raw_sv{raw};
-    std::size_t raw_pos = 0;
-    while (raw_pos < raw_sv.size()) {
-        const auto nl = raw_sv.find('\n', raw_pos);
-        const std::string_view line =
-            (nl == std::string_view::npos) ? raw_sv.substr(raw_pos) : raw_sv.substr(raw_pos, nl - raw_pos);
-        const std::string_view trimmed = trim_ascii(line);
-        if (!trimmed.starts_with('#')) {
-            filtered.append(line);
-            if (nl != std::string_view::npos) {
-                filtered.push_back('\n');
-            }
-        }
-        if (nl == std::string_view::npos) {
-            break;
-        }
-        raw_pos = nl + 1;
-    }
-
-    return std::string{trim_ascii(filtered)};
+    return extract_prompt_above_sentinel(raw);
 }
 
 } // namespace sys

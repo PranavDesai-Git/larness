@@ -26,6 +26,7 @@ target_sources(larness_core
         FILE_SET CXX_MODULES FILES
             src/config.cppm
             src/sys.cppm
+            src/tui.cppm
             src/json.cppm
             src/undo.cppm
             src/search.cppm
