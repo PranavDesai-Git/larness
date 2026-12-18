@@ -846,6 +846,7 @@ using SubagentFn = std::function_ref<
 struct FrameTrace {
     std::vector<std::string> touched_files;
     std::vector<std::string> cmds;
+    std::size_t tool_calls{0};
 
     [[nodiscard]] std::string format_footer() const {
         if (touched_files.empty() && cmds.empty()) {
@@ -910,11 +911,18 @@ public:
         }
 
         const auto& cwd = shell_.cwd();
+        auto bump_calls = [&]() {
+            if (!traces_.empty()) {
+                ++traces_.back().tool_calls;
+            }
+        };
 
         if (name == "pwd") {
+            bump_calls();
             return cwd.string();
         }
         if (name == "cd") {
+            bump_calls();
             auto path = detail::req_str(args, "path");
             if (!path) return std::unexpected(std::move(path.error()));
             auto res = shell_.change_dir(*path);
@@ -922,15 +930,25 @@ public:
             return res->string();
         }
         if (name == "ls") {
+            bump_calls();
             return detail::tool_ls(cwd, args);
         }
         if (name == "mkdir") {
-            return detail::tool_mkdir(cwd, args);
+            bump_calls();
+            auto res = detail::tool_mkdir(cwd, args);
+            if (res && !traces_.empty()) {
+                if (auto p = args.get_str("path")) {
+                    record_touched(detail::resolve_path(cwd, *p).string());
+                }
+            }
+            return res;
         }
         if (name == "read_file") {
+            bump_calls();
             return detail::tool_read_file(cwd, args);
         }
         if (name == "write_file") {
+            bump_calls();
             auto res = detail::tool_write_file(cwd, undo_, args);
             if (res && !traces_.empty()) {
                 if (auto p = args.get_str("path")) {
@@ -940,6 +958,7 @@ public:
             return res;
         }
         if (name == "edit_file") {
+            bump_calls();
             auto res = detail::tool_edit_file(cwd, undo_, args);
             if (res && !traces_.empty()) {
                 if (auto p = args.get_str("path")) {
@@ -949,12 +968,15 @@ public:
             return res;
         }
         if (name == "grep") {
+            bump_calls();
             return detail::tool_grep(cwd, args);
         }
         if (name == "glob") {
+            bump_calls();
             return detail::tool_glob(cwd, args);
         }
         if (name == "write_artifact") {
+            bump_calls();
             auto res = detail::tool_write_artifact(args);
             if (res && !traces_.empty()) {
                 record_touched(*res);
@@ -962,14 +984,17 @@ public:
             return res;
         }
         if (name == "web_search") {
+            bump_calls();
             return detail::tool_web_search(args);
         }
         if (name == "fetch_url") {
+            bump_calls();
             auto url = detail::req_str(args, "url");
             if (!url) return std::unexpected(std::move(url.error()));
             return search::fetch_url(*url);
         }
         if (name == "run_cmd") {
+            bump_calls();
             auto cmd = detail::req_str(args, "cmd");
             if (!cmd) return std::unexpected(std::move(cmd.error()));
             auto res = shell_.run_approved(*cmd, std::move(stoken));
@@ -979,6 +1004,7 @@ public:
             return res;
         }
         if (name == "spawn_subagent") {
+            bump_calls();
             auto role = detail::req_str(args, "role");
             if (!role) return std::unexpected(std::move(role.error()));
             auto prompt = detail::req_str(args, "prompt");

@@ -535,21 +535,25 @@ public:
                 if (sys::sigint_requested() || stoken.stop_requested()) {
                     return *reply_res;
                 }
-                mem::RunRecord rec{
-                    .turn_id = turn_counter_,
-                    .timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-                                     std::chrono::system_clock::now().time_since_epoch())
-                                     .count(),
-                    .rating = 1,
-                    .cwd = shell_.cwd().string(),
-                    .prompt = std::string{user_prompt},
-                    .summary = make_run_summary(*reply_res),
-                    .tool_trace = std::move(tool_trace),
-                };
-                if (auto add_res = memory_.add(std::move(rec))) {
-                    last_recorded_turn_ = turn_counter_;
-                } else {
-                    tui::print_warn(std::format("failed to record run memory: {}", add_res.error()));
+                // Only auto-record runs that actually exercised tools so zero-tool chat/hallucinations
+                // never pollute ~/.local/share/larness/runs.bin.
+                if (!tool_trace.empty()) {
+                    mem::RunRecord rec{
+                        .turn_id = turn_counter_,
+                        .timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count(),
+                        .rating = 1,
+                        .cwd = shell_.cwd().string(),
+                        .prompt = std::string{user_prompt},
+                        .summary = make_run_summary(*reply_res),
+                        .tool_trace = std::move(tool_trace),
+                    };
+                    if (auto add_res = memory_.add(std::move(rec))) {
+                        last_recorded_turn_ = turn_counter_;
+                    } else {
+                        tui::print_warn(std::format("failed to record run memory: {}", add_res.error()));
+                    }
                 }
                 using kv_t = decltype(session_.kv_used());
                 tui::print_turn_footer(
@@ -681,15 +685,18 @@ public:
 
         session_.set_system_prompt(std::format(
             "You are a focused subagent acting as: {}.\n"
+            "Current working directory: {}\n"
             "Complete ONLY the assigned subtask using the available tools.\n"
             "{}\n\n"
             "STRICT OUTPUT CONTRACT:\n"
+            "- Actually perform edits/checks with tools (write_file, edit_file, mkdir, read_file, run_cmd); never claim [done] from imagination.\n"
             "- When finished, respond with NO tool calls.\n"
             "- Line 1 MUST be literally `[done]` or `[failure]`.\n"
-            "- If `[done]`: add 1-2 concise sentences summarizing changes/findings.\n"
+            "- If `[done]`: add 1-2 concise sentences summarizing verified changes/findings.\n"
             "- If `[failure]`: list the exact reasons, errors seen, and what you tried.\n\n"
             "{}\n{}",
             role,
+            shell_.cwd().string(),
             depth_rule,
             probe::format_env_block(env_),
             tools::definitions_prompt()));
@@ -703,6 +710,8 @@ public:
             return run_subagent(r, p, stoken);
         };
 
+        std::size_t sub_tool_calls = 0;
+        bool nudged_zero_tools = false;
         for (std::size_t iter = 0; iter < cfg::SUBAGENT_MAX_ITERS; ++iter) {
             if (sys::sigint_requested() || stoken.stop_requested()) {
                 return std::unexpected("Subagent interrupted");
@@ -722,8 +731,33 @@ public:
                 if (sys::sigint_requested() || stoken.stop_requested()) {
                     return std::unexpected("Subagent interrupted");
                 }
+                if (sub_tool_calls == 0) {
+                    if (!nudged_zero_tools && iter + 1 < cfg::SUBAGENT_MAX_ITERS) {
+                        nudged_zero_tools = true;
+                        tui::print_warn("subagent made 0 tool calls; nudging to execute tools");
+                        session_.append_message(
+                            "user",
+                            "You made 0 tool calls. Do NOT pretend work is done from memory. "
+                            "Execute the subtask using tools (write_file, edit_file, mkdir, read_file, run_cmd, etc.) "
+                            "or respond with [failure] explaining why.");
+                        continue;
+                    }
+                    const auto trace = frame_guard.pop_trace();
+                    const std::string footer = trace.format_footer().empty()
+                        ? std::string{"touched: none | cmds: none"}
+                        : trace.format_footer();
+                    const std::string out = std::format(
+                        "[failure]\nSubagent exited without calling any tools (0 tool calls, 0 files touched).\n{}",
+                        footer);
+                    frame_guard.print_end(out);
+                    return out;
+                }
+
                 const auto trace = frame_guard.pop_trace();
-                std::string out = normalize_subagent_result(*reply_res, false, false, trace.format_footer());
+                const std::string footer = trace.format_footer().empty()
+                    ? std::string{"touched: none | cmds: none"}
+                    : trace.format_footer();
+                std::string out = normalize_subagent_result(*reply_res, false, false, footer);
                 frame_guard.print_end(out);
                 return out;
             }
@@ -733,6 +767,7 @@ public:
             }
 
             for (const auto& tc : calls) {
+                ++sub_tool_calls;
                 (void)execute_tool_call(session_, tc, subagent_cb, stoken);
                 if (sys::sigint_requested() || stoken.stop_requested()) {
                     return std::unexpected("Subagent interrupted");
@@ -741,7 +776,10 @@ public:
         }
 
         const auto trace = frame_guard.pop_trace();
-        std::string out = normalize_subagent_result("", true, false, trace.format_footer());
+        const std::string footer = trace.format_footer().empty()
+            ? std::string{"touched: none | cmds: none"}
+            : trace.format_footer();
+        std::string out = normalize_subagent_result("", true, false, footer);
         frame_guard.print_end(out);
         return out;
     }

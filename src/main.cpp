@@ -18,6 +18,7 @@ void print_help() {
         "  larness -p \"<prompt>\"    Run a single prompt and exit\n"
         "  larness \"<prompt>\"       Run a single prompt and exit\n"
         "  larness --undo           Undo the most recent turn (fast, no model load)\n"
+        "  larness --clear-memory   Clear saved run memory (runs.bin)\n"
         "  larness --probe          Print detected <system_env> and exit\n"
         "  larness --help           Show this help\n\n"
         "Idle bar keys:\n"
@@ -128,6 +129,20 @@ int main(int argc, char** argv) {
         }
         if (arg == "--undo" || arg == "-u") {
             return run_fast_undo();
+        }
+        if (arg == "--clear-memory") {
+            const std::filesystem::path db_path =
+                std::format("{}{}/{}", sys::home_dir(), cfg::DATA_REL_DIR, cfg::RUNS_DB_NAME);
+            std::error_code ec;
+            const bool removed = std::filesystem::remove(db_path, ec);
+            if (ec) {
+                tui::print_error(std::format("failed to clear {}: {}", db_path.string(), ec.message()));
+                return 1;
+            }
+            tui::print_info(removed
+                ? std::format("cleared {}", db_path.string())
+                : std::format("nothing to clear ({} does not exist)", db_path.string()));
+            return 0;
         }
         if (arg == "--probe") {
             const auto env = probe::gather();

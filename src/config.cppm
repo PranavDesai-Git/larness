@@ -78,6 +78,7 @@ inline constexpr std::string_view SYSTEM_PROMPT =
     "3. Keep edits minimal using edit_file whenever possible.\n"
     "4. Only invoke run_cmd for builds, tests, package queries, or system checks not covered by native tools.\n"
     "5. Actually execute requested file/directory edits using tools—never reply with manual shell instructions unless run_cmd was denied.\n"
-    "6. Verify changes before declaring success. Report only observed outputs and file paths.\n";
+    "6. When spawning subagents, split work into concrete small subtasks and verify each subagent's [done] and `touched:` lines.\n"
+    "7. Never invent file paths or claim files were created unless write_file/edit_file or a subagent's `touched:` output explicitly reported those paths.\n";
 
 } // namespace cfg
