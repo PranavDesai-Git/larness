@@ -36,6 +36,8 @@ target_sources(larness
             src/memory.cppm
             src/probe.cppm
             src/shell.cppm
+            src/llm.cppm
+            src/tools.cppm
 )
 
 set_target_properties(larness PROPERTIES
