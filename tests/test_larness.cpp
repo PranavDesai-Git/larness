@@ -778,6 +778,27 @@ void test_tools(TestRunner& t, const fs::path& work_dir, const fs::path& home_di
                             make_obj({{"role", "fail"}, {"prompt", "boom"}}),
                             sub_cb),
                 "spawn_subagent propagates error");
+
+    // mkdir + tilde expansion (~) across cd, mkdir, write_file
+    if (auto r = reg.execute("mkdir", make_obj({{"path", "~/py_test/hallo"}}), noop_subagent);
+        t.check_ok(r, "mkdir with ~/... expands HOME")) {
+        t.check(fs::is_directory(home_dir / "py_test" / "hallo"), "mkdir created ~/py_test/hallo");
+    }
+    if (auto r = reg.execute("cd", make_obj({{"path", "~/py_test/hallo"}}), noop_subagent);
+        t.check_ok(r, "cd with ~/... expands HOME")) {
+        t.check(fs::path{*r} == fs::weakly_canonical(home_dir / "py_test" / "hallo"),
+                "cd switched into ~/py_test/hallo");
+    }
+    if (auto r = reg.execute("write_file",
+                             make_obj({{"path", "~/py_test/hallo/main.py"},
+                                       {"content", "print(\"ok\")\n"}}),
+                             noop_subagent);
+        t.check_ok(r, "write_file with ~/... expands HOME")) {
+        auto got = slurp_file(home_dir / "py_test" / "hallo" / "main.py");
+        t.check(got.has_value() && *got == "print(\"ok\")\n", "tilde write_file content");
+    }
+    t.check_ok(reg.execute("cd", make_obj({{"path", work_dir.string()}}), noop_subagent),
+               "cd back to work_dir");
 }
 
 void test_frame_trace(TestRunner& t, const fs::path& work_dir, const fs::path& home_dir) {

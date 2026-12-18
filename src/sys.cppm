@@ -517,6 +517,16 @@ std::string home_dir()
     return get_env_or("HOME", "/tmp");
 }
 
+[[nodiscard]] std::string expand_tilde(std::string_view raw) {
+    if (raw == "~") {
+        return home_dir();
+    }
+    if (raw.starts_with("~/")) {
+        return home_dir() + std::string(raw.substr(1));
+    }
+    return std::string(raw);
+}
+
 std::string uname_summary()
     post(r: !r.empty())
 {

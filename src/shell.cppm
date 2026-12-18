@@ -228,7 +228,8 @@ public:
             return std::unexpected("Target directory path is empty.");
         }
 
-        const std::filesystem::path p(target);
+        const std::string expanded = sys::expand_tilde(target);
+        const std::filesystem::path p(expanded);
         const std::filesystem::path candidate = p.is_absolute() ? p : (cwd_ / p);
 
         std::error_code ec;

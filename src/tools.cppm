@@ -34,7 +34,8 @@ inline constexpr std::array WALK_SKIP_DIRS = {
     if (raw.empty()) {
         return cwd;
     }
-    const std::filesystem::path p(raw);
+    const std::string expanded = sys::expand_tilde(raw);
+    const std::filesystem::path p(expanded);
     if (p.is_absolute()) {
         return p.lexically_normal();
     }
@@ -787,6 +788,24 @@ inline constexpr std::array WALK_SKIP_DIRS = {
     return out;
 }
 
+[[nodiscard]] std::expected<std::string, std::string> tool_mkdir(
+    const std::filesystem::path& cwd,
+    const json::Value& args)
+{
+    auto path_arg = req_str(args, "path");
+    if (!path_arg) return std::unexpected(std::move(path_arg.error()));
+    const auto p = resolve_path(cwd, *path_arg);
+    std::error_code ec;
+    const bool created = std::filesystem::create_directories(p, ec);
+    if (ec) {
+        return std::unexpected(std::format("mkdir {} failed: {}", p.string(), ec.message()));
+    }
+    if (!std::filesystem::is_directory(p, ec) || ec) {
+        return std::unexpected(std::format("path exists and is not a directory: {}", p.string()));
+    }
+    return std::format("{} {}", created ? "created" : "exists", p.string());
+}
+
 inline constexpr std::string_view DEFINITIONS_PROMPT =
 R"TOOLS(You are provided with function signatures within <tools></tools> XML tags.
 To call a tool, respond with a JSON object inside <tool_call></tool_call> tags:
@@ -796,6 +815,7 @@ To call a tool, respond with a JSON object inside <tool_call></tool_call> tags:
 {"type": "function", "function": {"name": "pwd", "description": "Print current working directory.", "parameters": {"type": "object", "properties": {}, "required": []}}}
 {"type": "function", "function": {"name": "cd", "description": "Change working directory.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Target directory path"}}, "required": ["path"]}}}
 {"type": "function", "function": {"name": "ls", "description": "List directory entries (dirs first).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Directory path (default '.')"}, "depth": {"type": "integer", "description": "Depth 1..3 (default 1)"}}, "required": []}}}
+{"type": "function", "function": {"name": "mkdir", "description": "Create a directory and any missing parent directories.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Directory path"}}, "required": ["path"]}}}
 {"type": "function", "function": {"name": "read_file", "description": "Read numbered lines from a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "File path"}, "start_line": {"type": "integer", "description": "1-based start line (default 1)"}, "end_line": {"type": "integer", "description": "1-based end line (0 = default span)"}}, "required": ["path"]}}}
 {"type": "function", "function": {"name": "write_file", "description": "Write full content to a file (with undo snapshot).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "File path"}, "content": {"type": "string", "description": "File content"}}, "required": ["path", "content"]}}}
 {"type": "function", "function": {"name": "edit_file", "description": "Replace one exact occurrence of old_text with new_text (with undo snapshot).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "File path"}, "old_text": {"type": "string", "description": "Exact unique text to replace"}, "new_text": {"type": "string", "description": "Replacement text"}}, "required": ["path", "old_text", "new_text"]}}}
@@ -904,6 +924,9 @@ public:
         if (name == "ls") {
             return detail::tool_ls(cwd, args);
         }
+        if (name == "mkdir") {
+            return detail::tool_mkdir(cwd, args);
+        }
         if (name == "read_file") {
             return detail::tool_read_file(cwd, args);
         }
@@ -963,7 +986,9 @@ public:
             return subagent_fn(*role, *prompt);
         }
 
-        return std::unexpected(std::format("unknown tool '{}'", name));
+        return std::unexpected(std::format(
+            "unknown tool '{}'. Available tools: pwd, cd, ls, mkdir, read_file, write_file, edit_file, grep, glob, write_artifact, web_search, fetch_url, run_cmd, spawn_subagent",
+            name));
     }
 
 private:
