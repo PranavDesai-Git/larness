@@ -20,42 +20,81 @@ set(GGML_OPENMP ON CACHE BOOL "" FORCE)
 add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 find_package(CURL REQUIRED)
 
-add_executable(larness
-    src/main.cpp
-)
-
-target_sources(larness
+add_library(larness_core STATIC)
+target_sources(larness_core
     PUBLIC
         FILE_SET CXX_MODULES FILES
             src/config.cppm
             src/sys.cppm
             src/json.cppm
-            src/llama_wrap.cppm
             src/undo.cppm
             src/search.cppm
             src/memory.cppm
             src/probe.cppm
             src/shell.cppm
-            src/llm.cppm
             src/tools.cppm
 )
+set_target_properties(larness_core PROPERTIES
+    CXX_STANDARD 26
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_MODULE_STD ON
+)
+target_compile_options(larness_core PRIVATE
+    -fcontracts
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+target_link_libraries(larness_core PUBLIC
+    CURL::libcurl
+    stdc++exp
+)
 
+add_executable(larness
+    src/main.cpp
+)
+target_sources(larness
+    PUBLIC
+        FILE_SET CXX_MODULES FILES
+            src/llama_wrap.cppm
+            src/llm.cppm
+            src/agent.cppm
+)
 set_target_properties(larness PROPERTIES
     CXX_STANDARD 26
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
     CXX_MODULE_STD ON
 )
-
 target_compile_options(larness PRIVATE
     -fcontracts
     -Wall
     -Wextra
     -Wpedantic
 )
-
 target_link_libraries(larness PRIVATE
+    larness_core
     llama
-    CURL::libcurl
-    stdc++exp
 )
+
+enable_testing()
+add_executable(larness_tests
+    tests/test_larness.cpp
+)
+set_target_properties(larness_tests PROPERTIES
+    CXX_STANDARD 26
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_MODULE_STD ON
+)
+target_compile_options(larness_tests PRIVATE
+    -fcontracts
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+target_link_libraries(larness_tests PRIVATE
+    larness_core
+)
+add_test(NAME larness_unit_tests COMMAND larness_tests)
