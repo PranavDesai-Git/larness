@@ -8,6 +8,7 @@ Minimal, suckless local C++26 agent harness powered by statically linked `llama.
 - **Native C++ Tools (`tools.cppm`):** `pwd`, `cd`, `ls`, `read_file`, `write_file`, `edit_file`, `grep`, `glob`, `write_artifact`, `web_search`, `fetch_url`, `spawn_subagent`, and `run_cmd`.
 - **Approve-Only `run_cmd` (`shell.cppm`):** Prompts `/dev/tty` `[y/n/a/d]`, blocks shell-chaining/destructive binaries (`sudo`, `rm`, `pacman`, etc.) from `[a]` session caching, and filters massive compiler output down to errors + tail.
 - **Global Undo & Memory:** Turn-level file journal under `~/.local/share/larness/undo/` (`/undo` reverts modified files anywhere on disk and drops the turn from `~/.local/share/larness/runs.bin`) plus BM25 retrieval over past successful runs (`/good` boosts the last run).
+- **Call-Stack Subagents (`agent.cppm`):** Single-context call stack using `llama_state_seq_save_file` / `load_file` (`MAX_SUBAGENT_DEPTH = 3`) and the `[done]` / `[failure]` response protocol with ground-truth `touched:` / `cmds:` footers.
 - **Startup Probe (`probe.cppm`):** Detects distro, package manager, kernel, display server, `$SHELL`, `$EDITOR`, Neovim version/config (`lazy.nvim`), and installed compilers.
 
 ## Build & Test
