@@ -13,7 +13,7 @@ inline constexpr std::string_view MODEL_PATH =
 
 // Context & CPU tuning for 11 GiB RAM + Intel i3-1215U (2 P-cores + 4 E-cores).
 inline constexpr std::uint32_t N_CTX = 8192;
-inline constexpr std::uint32_t SUBAGENT_N_CTX = 4096;
+inline constexpr std::size_t MAX_SUBAGENT_DEPTH = 3;
 inline constexpr std::uint32_t N_BATCH = 512;
 inline constexpr std::int32_t N_THREADS = 4;
 inline constexpr std::int32_t N_THREADS_BATCH = 4;

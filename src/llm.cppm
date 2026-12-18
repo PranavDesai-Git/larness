@@ -36,6 +36,13 @@ struct Message {
     std::string content;
 };
 
+/// Saved session state for single-context call-stack frame push/pop.
+struct SessionFrame {
+    std::vector<Message> history;
+    std::vector<lw::Token> cached_tokens;
+    std::filesystem::path kv_path;
+};
+
 /// Owns the llama.cpp backend lifetime and a loaded GGUF model.
 class Engine {
 public:
@@ -138,6 +145,58 @@ public:
         ctx_.clear_memory();
         cached_tokens_.clear();
         sampler_.reset();
+    }
+
+    /// Saves history and KV state to a frame (persisting KV to `kv_path` when non-empty) and resets the session.
+    [[nodiscard]] std::expected<SessionFrame, std::string> push_frame(
+        const std::filesystem::path& kv_path)
+    {
+        if (ctx_.raw() == nullptr || sampler_.raw() == nullptr) {
+            return std::unexpected("Session is not initialized");
+        }
+
+        SessionFrame frame;
+        frame.history = std::move(history_);
+        frame.cached_tokens = std::move(cached_tokens_);
+
+        if (!frame.cached_tokens.empty() && !kv_path.empty()) {
+            std::error_code ec;
+            if (const auto parent = kv_path.parent_path(); !parent.empty()) {
+                std::filesystem::create_directories(parent, ec);
+            }
+            if (auto saved = ctx_.save_seq_state(kv_path.string(), frame.cached_tokens); saved) {
+                frame.kv_path = kv_path;
+            }
+        }
+
+        history_.clear();
+        cached_tokens_.clear();
+        ctx_.clear_memory();
+        sampler_.reset();
+        return frame;
+    }
+
+    /// Restores a previously pushed frame, falling back cleanly to re-prefill if KV restoration fails.
+    void pop_frame(SessionFrame frame)
+        pre(ctx_.raw() != nullptr)
+        pre(sampler_.raw() != nullptr)
+    {
+        ctx_.clear_memory();
+        sampler_.reset();
+        history_ = std::move(frame.history);
+        cached_tokens_.clear();
+
+        if (!frame.kv_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(frame.kv_path, ec)) {
+                if (auto loaded = ctx_.load_seq_state(frame.kv_path.string())) {
+                    cached_tokens_ = std::move(*loaded);
+                } else {
+                    ctx_.clear_memory();
+                }
+            }
+            std::filesystem::remove(frame.kv_path, ec);
+        }
     }
 
     const std::vector<Message>& history() const noexcept {

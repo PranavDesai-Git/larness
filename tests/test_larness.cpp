@@ -596,6 +596,15 @@ void test_probe(TestRunner& t) {
             "synthetic nvim line formatted");
 }
 
+[[nodiscard]] json::Value make_json_obj(
+    std::initializer_list<std::pair<std::string, json::Value>> kv) {
+    json::Object o;
+    for (const auto& [k, v] : kv) {
+        o.emplace_back(k, v);
+    }
+    return json::Value{std::move(o)};
+}
+
 void test_tools(TestRunner& t, const fs::path& work_dir, const fs::path& home_dir) {
     const fs::path tools_dir = work_dir / "tools_ws";
     std::error_code ec;
@@ -615,13 +624,7 @@ void test_tools(TestRunner& t, const fs::path& work_dir, const fs::path& home_di
         return std::string{"noop"};
     };
 
-    const auto make_obj = [](std::initializer_list<std::pair<std::string, json::Value>> kv) {
-        json::Object o;
-        for (const auto& [k, v] : kv) {
-            o.emplace_back(k, v);
-        }
-        return json::Value{std::move(o)};
-    };
+    const auto& make_obj = make_json_obj;
 
     t.check(tools::definitions_prompt().contains("<tools>"), "definitions_prompt has <tools>");
     t.check_err(reg.execute("", make_obj({}), noop_subagent), "empty tool name fails");
@@ -777,6 +780,192 @@ void test_tools(TestRunner& t, const fs::path& work_dir, const fs::path& home_di
                 "spawn_subagent propagates error");
 }
 
+void test_frame_trace(TestRunner& t, const fs::path& work_dir, const fs::path& home_dir) {
+    // 1. Direct FrameTrace formatting (empty, touched-only, cmds-only including denied, both).
+    {
+        const tools::FrameTrace empty_trace;
+        t.check(empty_trace.format_footer().empty(), "empty FrameTrace::format_footer() == \"\"");
+
+        const tools::FrameTrace touched_only{
+            .touched_files = {"src/a.cpp", "src/b.cpp"},
+            .cmds = {},
+        };
+        t.check(touched_only.format_footer() == "touched: src/a.cpp, src/b.cpp",
+                "touched-only FrameTrace footer");
+
+        const tools::FrameTrace cmds_only{
+            .touched_files = {},
+            .cmds = {"cmake --build build (exit 0)", "rm -rf / (denied)"},
+        };
+        t.check(cmds_only.format_footer() ==
+                    "cmds: cmake --build build (exit 0), rm -rf / (denied)",
+                "cmds-only FrameTrace footer with denied status");
+
+        const tools::FrameTrace both{
+            .touched_files = {"src/a.cpp"},
+            .cmds = {"ctest (exit 0)", "sudo reboot (denied)"},
+        };
+        t.check(both.format_footer() ==
+                    "touched: src/a.cpp | cmds: ctest (exit 0), sudo reboot (denied)",
+                "combined FrameTrace footer");
+    }
+
+    const fs::path trace_dir = work_dir / "trace_ws";
+    std::error_code ec;
+    fs::create_directories(trace_dir, ec);
+
+    undo::TurnJournal journal;
+    t.check_ok(journal.begin_turn(11), "begin_turn(11) for frame trace");
+    sh::ShellRunner shell;
+    tools::Registry reg{journal, shell};
+
+    auto noop_subagent = [](std::string_view, std::string_view)
+        -> std::expected<std::string, std::string> {
+        return std::string{"noop"};
+    };
+
+    t.check_ok(reg.execute("cd", make_json_obj({{"path", trace_dir.string()}}), noop_subagent),
+               "cd to trace_dir");
+    const fs::path canon_dir = fs::canonical(trace_dir);
+    const fs::path expected_artifacts_root =
+        fs::path{std::format("{}{}/{}", home_dir.string(), cfg::DATA_REL_DIR, cfg::ARTIFACTS_DIR_NAME)}
+            .lexically_normal();
+
+    // 2. Popping when stack is empty returns an empty FrameTrace safely,
+    //    and tool calls with no active trace do not create phantom frames.
+    {
+        const tools::FrameTrace empty_before = reg.pop_trace();
+        t.check(empty_before.touched_files.empty() && empty_before.cmds.empty() &&
+                    empty_before.format_footer().empty(),
+                "pop_trace on empty stack returns empty FrameTrace");
+
+        t.check_ok(reg.execute("write_file",
+                               make_json_obj({{"path", "inner_target.txt"}, {"content", "v1\n"}}),
+                               noop_subagent),
+                   "seed inner_target.txt outside trace");
+
+        const tools::FrameTrace still_empty = reg.pop_trace();
+        t.check(still_empty.touched_files.empty() && still_empty.cmds.empty(),
+                "tool calls without active trace leave stack empty");
+    }
+
+    // 3. Touched-only frame footer formatting via Registry.
+    {
+        reg.push_trace();
+        t.check_ok(reg.execute("write_file",
+                               make_json_obj({{"path", "touched_only.txt"}, {"content", "hi\n"}}),
+                               noop_subagent),
+                   "write_file in touched-only frame");
+        const tools::FrameTrace f = reg.pop_trace();
+        const std::string expected_p = (canon_dir / "touched_only.txt").lexically_normal().string();
+        t.check(f.touched_files == std::vector<std::string>{expected_p},
+                "touched-only frame recorded write_file path");
+        t.check(f.cmds.empty(), "touched-only frame has no cmds");
+        t.check(f.format_footer() == std::format("touched: {}", expected_p),
+                "touched-only Registry footer formats cleanly");
+    }
+
+    // 4. Nested outer / inner (subagent) frame isolation across write_file, edit_file,
+    //    write_artifact, and run_cmd.
+    reg.push_trace();
+
+    t.check_ok(reg.execute("write_file",
+                           make_json_obj({{"path", "outer.txt"}, {"content", "outer1\n"}}),
+                           noop_subagent),
+               "outer write_file outer.txt");
+    t.check_ok(reg.execute("write_file",
+                           make_json_obj({{"path", "./outer.txt"}, {"content", "outer2\n"}}),
+                           noop_subagent),
+               "outer write_file ./outer.txt (dedup)");
+    t.check_err(reg.execute("edit_file",
+                            make_json_obj({{"path", "inner_target.txt"},
+                                           {"old_text", "missing_text"},
+                                           {"new_text", "x"}}),
+                            noop_subagent),
+                "failed outer edit_file not recorded");
+    // Whitespace-only run_cmd fails deterministically in ShellRunner without opening /dev/tty.
+    t.check_err(reg.execute("run_cmd", make_json_obj({{"cmd", "   "}}), noop_subagent),
+                "outer run_cmd whitespace recorded as err");
+
+    tools::FrameTrace inner_captured;
+    auto subagent_with_trace = [&](std::string_view, std::string_view)
+        -> std::expected<std::string, std::string> {
+        reg.push_trace();
+
+        t.check_ok(reg.execute("edit_file",
+                               make_json_obj({{"path", "inner_target.txt"},
+                                              {"old_text", "v1"},
+                                              {"new_text", "v2"}}),
+                               noop_subagent),
+                   "inner edit_file v1->v2");
+        t.check_ok(reg.execute("edit_file",
+                               make_json_obj({{"path", "./inner_target.txt"},
+                                              {"old_text", "v2"},
+                                              {"new_text", "v3"}}),
+                               noop_subagent),
+                   "inner edit_file ./inner_target.txt v2->v3 (dedup)");
+        t.check_err(reg.execute("edit_file",
+                                make_json_obj({{"path", "outer.txt"},
+                                               {"old_text", "missing_text"},
+                                               {"new_text", "z"}}),
+                                noop_subagent),
+                    "failed inner edit_file not recorded");
+
+        t.check_ok(reg.execute("write_artifact",
+                               make_json_obj({{"name", "sub_report.md"}, {"content", "r1"}}),
+                               noop_subagent),
+                   "inner write_artifact sub_report.md");
+        t.check_ok(reg.execute("write_artifact",
+                               make_json_obj({{"name", "./sub_report.md"}, {"content", "r2"}}),
+                               noop_subagent),
+                   "inner write_artifact ./sub_report.md (dedup)");
+        t.check_err(reg.execute("write_artifact",
+                                make_json_obj({{"name", "../../.."}, {"content", "bad"}}),
+                                noop_subagent),
+                    "failed inner write_artifact not recorded");
+
+        t.check_err(reg.execute("run_cmd", make_json_obj({{"cmd", "\t"}}), noop_subagent),
+                    "inner run_cmd whitespace recorded as err");
+        t.check_err(reg.execute("run_cmd", make_json_obj({}), noop_subagent),
+                    "inner run_cmd missing cmd not recorded");
+
+        inner_captured = reg.pop_trace();
+        return std::string{"subagent ok"};
+    };
+
+    t.check_ok(reg.execute("spawn_subagent",
+                           make_json_obj({{"role", "worker"}, {"prompt", "edit and report"}}),
+                           subagent_with_trace),
+               "spawn_subagent executes inner trace");
+
+    const std::string outer_path = (canon_dir / "outer.txt").lexically_normal().string();
+    const std::string inner_path = (canon_dir / "inner_target.txt").lexically_normal().string();
+    const std::string artifact_path = (expected_artifacts_root / "sub_report.md").string();
+
+    t.check(inner_captured.touched_files ==
+                std::vector<std::string>{inner_path, artifact_path},
+            "inner trace contains only deduplicated edit_file and artifact paths");
+    t.check(inner_captured.cmds == std::vector<std::string>{"\t (err)"},
+            "inner trace contains only inner run_cmd");
+    t.check(inner_captured.format_footer() ==
+                std::format("touched: {}, {} | cmds: \t (err)", inner_path, artifact_path),
+            "inner trace footer formatted cleanly");
+
+    const tools::FrameTrace outer_trace = reg.pop_trace();
+    t.check(outer_trace.touched_files == std::vector<std::string>{outer_path},
+            "outer trace keeps outer write_file path without inner pollution");
+    t.check(outer_trace.cmds == std::vector<std::string>{"    (err)"},
+            "outer trace keeps outer run_cmd without inner pollution");
+    t.check(outer_trace.format_footer() ==
+                std::format("touched: {} | cmds:     (err)", outer_path),
+            "outer trace footer formatted cleanly");
+
+    const tools::FrameTrace empty_after = reg.pop_trace();
+    t.check(empty_after.touched_files.empty() && empty_after.cmds.empty() &&
+                empty_after.format_footer().empty(),
+            "pop_trace after all frames popped returns empty FrameTrace");
+}
+
 } // namespace
 
 int main() {
@@ -791,6 +980,9 @@ int main() {
     runner.section("probe", [&](TestRunner& t) { test_probe(t); });
     runner.section("tools", [&](TestRunner& t) {
         test_tools(t, env_guard.work_dir, env_guard.home_dir);
+    });
+    runner.section("trace", [&](TestRunner& t) {
+        test_frame_trace(t, env_guard.work_dir, env_guard.home_dir);
     });
 
     std::println("Summary: {}/{} sections passed",

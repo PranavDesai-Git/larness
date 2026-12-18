@@ -20,9 +20,31 @@ struct ParsedToolCall {
 
 [[nodiscard]] std::vector<ParsedToolCall> extract_tool_calls(std::string_view text);
 
+[[nodiscard]] std::string normalize_subagent_result(
+    std::string_view raw_reply,
+    bool hit_limit,
+    bool interrupted,
+    std::string_view trace_footer);
+
 } // namespace agent
 
 namespace {
+
+[[nodiscard]] constexpr char ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] constexpr bool starts_with_ci(std::string_view sv, std::string_view prefix) noexcept {
+    if (sv.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (ascii_lower(sv[i]) != ascii_lower(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
 
 [[nodiscard]] constexpr std::string_view trim_ws(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -368,6 +390,53 @@ std::vector<ParsedToolCall> extract_tool_calls(std::string_view text) {
     return calls;
 }
 
+std::string normalize_subagent_result(
+    std::string_view raw_reply,
+    bool hit_limit,
+    bool interrupted,
+    std::string_view trace_footer)
+{
+    const std::string stripped = strip_think_blocks(raw_reply);
+    std::string_view body = trim_ws(stripped);
+
+    std::string out;
+    if (interrupted) {
+        out = "[failure]\nSubagent interrupted.";
+        if (!body.empty()) {
+            out.push_back('\n');
+            out.append(body);
+        }
+    } else if (hit_limit) {
+        constexpr std::string_view fail_tag = "[failure]";
+        if (starts_with_ci(body, fail_tag)) {
+            body = trim_ws(body.substr(fail_tag.size()));
+        }
+        out = "[failure]\n";
+        out.append(body.empty() ? "Subagent reached max tool iterations without finishing." : body);
+    } else {
+        constexpr std::string_view done_tag = "[done]";
+        constexpr std::string_view fail_tag = "[failure]";
+        if (starts_with_ci(body, done_tag)) {
+            out = "[done]";
+            out.append(body.substr(done_tag.size()));
+        } else if (starts_with_ci(body, fail_tag)) {
+            out = "[failure]";
+            out.append(body.substr(fail_tag.size()));
+        } else if (body.empty()) {
+            out = "[failure]\nSubagent returned an empty response.";
+        } else {
+            out = "[done]\n";
+            out.append(body);
+        }
+    }
+
+    if (!trace_footer.empty()) {
+        out.push_back('\n');
+        out.append(trace_footer);
+    }
+    return out;
+}
+
 } // namespace agent
 
 export namespace agent {
@@ -427,20 +496,7 @@ public:
                 return std::unexpected("Generation interrupted");
             }
 
-            std::expected<std::string, std::string> reply_res = std::unexpected(std::string{});
-            bool printed_any = false;
-            {
-                ThinkStreamPrinter printer;
-                reply_res = session_.generate_reply(
-                    [&printer](std::string_view tok) { printer.feed(tok); },
-                    cfg::MAX_GEN_TOKENS,
-                    stoken);
-                printed_any = printer.printed_any();
-                printer.finish();
-            }
-            if (printed_any) {
-                std::println(std::cout, "");
-            }
+            auto reply_res = generate_streamed_reply(stoken);
             if (!reply_res) {
                 return std::unexpected(std::move(reply_res.error()));
             }
@@ -484,6 +540,9 @@ public:
                     tool_trace.append("; ");
                 }
                 tool_trace.append(format_trace_entry(tc, exec_res.has_value()));
+                if (sys::sigint_requested() || stoken.stop_requested()) {
+                    return std::unexpected("Turn interrupted");
+                }
             }
         }
 
@@ -501,26 +560,93 @@ public:
         if (trim_ws(role).empty() || trim_ws(prompt).empty()) {
             return std::unexpected("subagent role and prompt must not be empty");
         }
-
-        auto sub_res = llm::Session::create(engine_, cfg::SUBAGENT_N_CTX);
-        if (!sub_res) {
-            return std::unexpected(std::move(sub_res.error()));
+        if (subagent_depth_ >= cfg::MAX_SUBAGENT_DEPTH) {
+            return std::string{"[failure]\nMaximum subagent call depth reached."};
         }
-        llm::Session sub_sess = std::move(*sub_res);
 
-        sub_sess.set_system_prompt(std::format(
+        std::error_code tmp_ec;
+        auto tmp_dir = std::filesystem::temp_directory_path(tmp_ec);
+        if (tmp_ec || tmp_dir.empty()) {
+            tmp_dir = "/tmp";
+        }
+        const std::filesystem::path kv_path = tmp_dir / std::format(
+            "larness_frame_{:x}_d{}_t{}.kv",
+            frame_nonce_,
+            subagent_depth_ + 1,
+            ++frame_seq_);
+
+        auto frame_res = session_.push_frame(kv_path);
+        if (!frame_res) {
+            return std::unexpected(std::move(frame_res.error()));
+        }
+
+        struct StackFrameGuard {
+            llm::Session& session;
+            tools::Registry& tools;
+            std::size_t& depth;
+            llm::SessionFrame frame;
+            bool trace_popped = false;
+
+            StackFrameGuard(
+                llm::Session& s,
+                tools::Registry& t,
+                std::size_t& d,
+                llm::SessionFrame f) noexcept
+                : session(s), tools(t), depth(d), frame(std::move(f)) {}
+
+            StackFrameGuard(const StackFrameGuard&) = delete;
+            StackFrameGuard& operator=(const StackFrameGuard&) = delete;
+
+            [[nodiscard]] tools::FrameTrace pop_trace() {
+                if (trace_popped) {
+                    return {};
+                }
+                trace_popped = true;
+                return tools.pop_trace();
+            }
+
+            ~StackFrameGuard() {
+                if (!trace_popped) {
+                    (void)tools.pop_trace();
+                    trace_popped = true;
+                }
+                if (depth > 0) {
+                    --depth;
+                }
+                session.pop_frame(std::move(frame));
+            }
+        };
+
+        tools_.push_trace();
+        ++subagent_depth_;
+        StackFrameGuard frame_guard{session_, tools_, subagent_depth_, std::move(*frame_res)};
+
+        const std::string_view depth_rule = (subagent_depth_ < cfg::MAX_SUBAGENT_DEPTH)
+            ? "You may delegate focused subtasks with spawn_subagent if needed, or solve directly."
+            : "Maximum subagent depth reached: do NOT call spawn_subagent.";
+
+        session_.set_system_prompt(std::format(
             "You are a focused subagent acting as: {}.\n"
-            "You are a subagent. Do NOT call spawn_subagent. Return a concise factual summary.\n\n"
+            "Complete ONLY the assigned subtask using the available tools.\n"
+            "{}\n\n"
+            "STRICT OUTPUT CONTRACT:\n"
+            "- When finished, respond with NO tool calls.\n"
+            "- Line 1 MUST be literally `[done]` or `[failure]`.\n"
+            "- If `[done]`: add 1-2 concise sentences summarizing changes/findings.\n"
+            "- If `[failure]`: list the exact reasons, errors seen, and what you tried.\n\n"
             "{}\n{}",
             role,
+            depth_rule,
             probe::format_env_block(env_),
             tools::definitions_prompt()));
-        sub_sess.append_message("user", std::string{prompt});
+        session_.append_message("user", std::string{prompt});
+
+        std::println(std::cout, "\n[subagent: {} (depth {})]", role, subagent_depth_);
 
         const std::string log_tag = std::format("subagent:{}", role);
-        auto nested_deny = [](std::string_view, std::string_view)
+        auto subagent_cb = [this, &stoken](std::string_view r, std::string_view p)
             -> std::expected<std::string, std::string> {
-            return std::unexpected("nested spawn_subagent is disabled");
+            return run_subagent(r, p, stoken);
         };
 
         for (std::size_t iter = 0; iter < cfg::SUBAGENT_MAX_ITERS; ++iter) {
@@ -528,17 +654,21 @@ public:
                 return std::unexpected("Subagent interrupted");
             }
 
-            auto reply_res = sub_sess.generate_reply(
-                [](std::string_view) {},
-                cfg::MAX_GEN_TOKENS,
-                stoken);
+            auto reply_res = generate_streamed_reply(stoken);
             if (!reply_res) {
+                if (sys::sigint_requested() || stoken.stop_requested()) {
+                    return std::unexpected("Subagent interrupted");
+                }
                 return std::unexpected(std::move(reply_res.error()));
             }
 
             auto calls = extract_tool_calls(*reply_res);
             if (calls.empty()) {
-                return *reply_res;
+                if (sys::sigint_requested() || stoken.stop_requested()) {
+                    return std::unexpected("Subagent interrupted");
+                }
+                const auto trace = frame_guard.pop_trace();
+                return normalize_subagent_result(*reply_res, false, false, trace.format_footer());
             }
 
             if (sys::sigint_requested() || stoken.stop_requested()) {
@@ -546,14 +676,15 @@ public:
             }
 
             for (const auto& tc : calls) {
-                (void)execute_tool_call(sub_sess, tc, nested_deny, log_tag, stoken);
+                (void)execute_tool_call(session_, tc, subagent_cb, log_tag, stoken);
+                if (sys::sigint_requested() || stoken.stop_requested()) {
+                    return std::unexpected("Subagent interrupted");
+                }
             }
         }
 
-        return std::format(
-            "[Subagent '{}' reached maximum tool iteration limit ({}) without a final summary.]",
-            role,
-            cfg::SUBAGENT_MAX_ITERS);
+        const auto trace = frame_guard.pop_trace();
+        return normalize_subagent_result("", true, false, trace.format_footer());
     }
 
     [[nodiscard]] std::expected<std::string, std::string> undo_last_turn() {
@@ -612,7 +743,29 @@ private:
         , shell_()
         , memory_()
         , tools_(undo_, shell_)
-        , turn_counter_(undo_.current_turn()) {}
+        , turn_counter_(undo_.current_turn())
+        , frame_nonce_(static_cast<std::uint64_t>(
+              std::chrono::steady_clock::now().time_since_epoch().count())) {}
+
+    [[nodiscard]] std::expected<std::string, std::string> generate_streamed_reply(
+        std::stop_token stoken)
+    {
+        std::expected<std::string, std::string> reply_res = std::unexpected(std::string{});
+        bool printed_any = false;
+        {
+            ThinkStreamPrinter printer;
+            reply_res = session_.generate_reply(
+                [&printer](std::string_view tok) { printer.feed(tok); },
+                cfg::MAX_GEN_TOKENS,
+                stoken);
+            printed_any = printer.printed_any();
+            printer.finish();
+        }
+        if (printed_any) {
+            std::println(std::cout, "");
+        }
+        return reply_res;
+    }
 
     std::expected<std::string, std::string> execute_tool_call(
         llm::Session& session,
@@ -649,6 +802,9 @@ private:
     tools::Registry tools_;
     std::uint64_t turn_counter_{0};
     std::optional<std::uint64_t> last_recorded_turn_;
+    std::size_t subagent_depth_{0};
+    std::uint64_t frame_seq_{0};
+    std::uint64_t frame_nonce_{0};
 };
 
 } // namespace agent
