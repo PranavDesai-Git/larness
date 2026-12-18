@@ -614,28 +614,32 @@ void print_banner(
 
     if (term.color) {
         std::println(
+            std::cout,
             "\033[2;36m╭─\033[0m \033[1;36mlarness\033[0m \033[2m·\033[0m \033[1m{}\033[0m{} \033[2;36m{}\033[0m",
             model_name,
             model_size.empty() ? std::string{} : std::format(" \033[2m({})\033[0m", model_size),
             repeat_str("─", fill_top)
         );
         std::println(
+            std::cout,
             "\033[2;36m│\033[0m \033[2m{}\033[0m",
             env_prefix
         );
         std::println(
+            std::cout,
             "\033[2;36m│\033[0m \033[2mctx\033[0m {} \033[2m· mem {} {} · undo {}\033[0m",
             ctx_bar, mem_runs, runs_word, undo_str
         );
         std::println(
+            std::cout,
             "\033[2;36m╰{}\033[0m",
             repeat_str("─", bar_w > 1 ? bar_w - 1 : 20)
         );
     } else {
-        std::println("{}{}", plain_top, repeat_str("─", fill_top));
-        std::println("│ {}", env_prefix);
-        std::println("│ ctx {} · mem {} {} · undo {}", ctx_bar, mem_runs, runs_word, undo_str);
-        std::println("╰{}", repeat_str("─", bar_w > 1 ? bar_w - 1 : 20));
+        std::println(std::cout, "{}{}", plain_top, repeat_str("─", fill_top));
+        std::println(std::cout, "│ {}", env_prefix);
+        std::println(std::cout, "│ ctx {} · mem {} {} · undo {}", ctx_bar, mem_runs, runs_word, undo_str);
+        std::println(std::cout, "╰{}", repeat_str("─", bar_w > 1 ? bar_w - 1 : 20));
     }
 }
 
@@ -643,15 +647,15 @@ void print_user_prompt(std::string_view prompt) {
     const TermInfo term = query_term();
     const std::size_t wrap_w = (term.cols > 12) ? static_cast<std::size_t>(term.cols - 4) : 40;
     const std::vector<std::string_view> raw_lines = split_lines(prompt);
-    std::println();
+    std::println(std::cout, "");
     for (std::string_view raw : raw_lines) {
         std::vector<std::string_view> wrapped;
         wrap_line(raw, wrap_w, wrapped);
         for (std::string_view seg : wrapped) {
             if (term.color) {
-                std::println("\033[1;34m┃\033[0m {}", seg);
+                std::println(std::cout, "\033[1;34m┃\033[0m {}", seg);
             } else {
-                std::println("┃ {}", seg);
+                std::println(std::cout, "┃ {}", seg);
             }
         }
     }
@@ -676,25 +680,25 @@ void print_tool_call(
     const std::string res_fit = truncate_display(res_clean, std::max<std::size_t>(rem / 2, 16));
 
     if (term.color) {
-        std::print("{}\033[36m⚙ {}\033[0m", indent, name);
+        std::print(std::cout, "{}\033[36m⚙ {}\033[0m", indent, name);
         if (!args_fit.empty()) {
-            std::print("  \033[2m{}\033[0m", args_fit);
+            std::print(std::cout, "  \033[2m{}\033[0m", args_fit);
         }
-        std::print("  {}", ok ? "\033[32m✓\033[0m" : "\033[31m✗\033[0m");
+        std::print(std::cout, "  {}", ok ? "\033[32m✓\033[0m" : "\033[31m✗\033[0m");
         if (!res_fit.empty()) {
-            std::print(" {}{}\033[0m", ok ? "\033[2m" : "\033[31m", res_fit);
+            std::print(std::cout, " {}{}\033[0m", ok ? "\033[2m" : "\033[31m", res_fit);
         }
-        std::println();
+        std::println(std::cout, "");
     } else {
-        std::print("{}⚙ {}", indent, name);
+        std::print(std::cout, "{}⚙ {}", indent, name);
         if (!args_fit.empty()) {
-            std::print("  {}", args_fit);
+            std::print(std::cout, "  {}", args_fit);
         }
-        std::print("  {}", ok ? "✓" : "✗");
+        std::print(std::cout, "  {}", ok ? "✓" : "✗");
         if (!res_fit.empty()) {
-            std::print(" {}", res_fit);
+            std::print(std::cout, " {}", res_fit);
         }
-        std::println();
+        std::println(std::cout, "");
     }
 }
 
@@ -753,26 +757,26 @@ void print_diff_preview(
     for (std::size_t i = 0; i < show_del; ++i) {
         const std::string line = truncate_display(old_lines[head + i], line_budget);
         if (term.color) {
-            std::println("{}\033[31m- {}\033[0m", indent, line);
+            std::println(std::cout, "{}\033[31m- {}\033[0m", indent, line);
         } else {
-            std::println("{}- {}", indent, line);
+            std::println(std::cout, "{}- {}", indent, line);
         }
     }
     for (std::size_t i = 0; i < show_add; ++i) {
         const std::string line = truncate_display(new_lines[head + i], line_budget);
         if (term.color) {
-            std::println("{}\033[32m+ {}\033[0m", indent, line);
+            std::println(std::cout, "{}\033[32m+ {}\033[0m", indent, line);
         } else {
-            std::println("{}+ {}", indent, line);
+            std::println(std::cout, "{}+ {}", indent, line);
         }
     }
 
     const std::size_t omitted = (del_count - show_del) + (add_count - show_add);
     if (omitted > 0) {
         if (term.color) {
-            std::println("{}\033[2m… (+{} more lines)\033[0m", indent, omitted);
+            std::println(std::cout, "{}\033[2m… (+{} more lines)\033[0m", indent, omitted);
         } else {
-            std::println("{}… (+{} more lines)", indent, omitted);
+            std::println(std::cout, "{}… (+{} more lines)", indent, omitted);
         }
     }
 }
@@ -783,11 +787,12 @@ void print_subagent_start(std::string_view role, std::size_t depth) {
     const std::string indent = make_indent(outer, term.color);
     if (term.color) {
         std::println(
+            std::cout,
             "{}\033[2;36m╭─\033[0m \033[36msubagent\033[0m \033[2m·\033[0m \033[1m{}\033[0m \033[2m(depth {})\033[0m",
             indent, role, depth
         );
     } else {
-        std::println("{}╭─ subagent · {} (depth {})", indent, role, depth);
+        std::println(std::cout, "{}╭─ subagent · {} (depth {})", indent, role, depth);
     }
 }
 
@@ -831,19 +836,20 @@ void print_subagent_end(
         const std::string_view tone = ok ? "\033[32m" : "\033[31m";
         const std::string_view icon = ok ? "✓" : "✗";
         std::print(
+            std::cout,
             "{}\033[2;36m╰─\033[0m {}{} {}\033[0m \033[2m{}\033[0m",
             indent, tone, icon, tag, role
         );
         if (!summary.empty()) {
-            std::print(" \033[2m·\033[0m {}", summary);
+            std::print(std::cout, " \033[2m·\033[0m {}", summary);
         }
-        std::println();
+        std::println(std::cout, "");
     } else {
-        std::print("{}╰─ {} {} {}", indent, ok ? "✓" : "✗", tag, role);
+        std::print(std::cout, "{}╰─ {} {} {}", indent, ok ? "✓" : "✗", tag, role);
         if (!summary.empty()) {
-            std::print(" · {}", summary);
+            std::print(std::cout, " · {}", summary);
         }
-        std::println();
+        std::println(std::cout, "");
     }
 }
 
@@ -886,14 +892,14 @@ public:
         flush_pending_normal();
 
         if (term_.color && (in_inline_code_ || in_bold_ || in_code_block_)) {
-            std::print("\033[0m");
+            std::print(std::cout, "\033[0m");
         }
         in_inline_code_ = false;
         in_bold_ = false;
         in_code_block_ = false;
 
         if ((header_printed_ || (indent_depth_ > 0 && has_visible_output_)) && !at_line_start_) {
-            std::println();
+            std::println(std::cout, "");
             at_line_start_ = true;
         }
         std::cout.flush();
@@ -991,16 +997,16 @@ private:
         ).count();
         if (!show_think_) {
             if (term_.color) {
-                std::print("\r\033[2K{}  \033[2m◇ thought {:.1f}s\033[0m\n", indent_str_, elapsed);
+                std::print(std::cout, "\r\033[2K{}  \033[2m◇ thought {:.1f}s\033[0m\n", indent_str_, elapsed);
             } else {
-                std::println("{}  ◇ thought {:.1f}s", indent_str_, elapsed);
+                std::println(std::cout, "{}  ◇ thought {:.1f}s", indent_str_, elapsed);
             }
         } else {
             if (term_.color) {
-                std::print("\033[0m");
+                std::print(std::cout, "\033[0m");
             }
             if (think_had_text_ && !think_at_line_start_) {
-                std::println();
+                std::println(std::cout, "");
             }
         }
         zone_ = Zone::Normal;
@@ -1013,6 +1019,7 @@ private:
             "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
         };
         std::print(
+            std::cout,
             "\r\033[2K{}  \033[2m{} thinking... {:.1f}s\033[0m",
             indent_str_,
             frames[think_frame_ % frames.size()],
@@ -1056,20 +1063,20 @@ private:
             think_had_text_ = true;
             if (think_at_line_start_) {
                 if (term_.color) {
-                    std::print("{}  \033[2m│ ", indent_str_);
+                    std::print(std::cout, "{}  \033[2m│ ", indent_str_);
                 } else {
-                    std::print("{}  │ ", indent_str_);
+                    std::print(std::cout, "{}  │ ", indent_str_);
                 }
                 think_at_line_start_ = false;
             }
             if (c == '\n') {
                 if (term_.color) {
-                    std::print("\033[0m");
+                    std::print(std::cout, "\033[0m");
                 }
-                std::print("\n");
+                std::print(std::cout, "\n");
                 think_at_line_start_ = true;
             } else if (c != '\r') {
-                std::print("{}", c);
+                std::print(std::cout, "{}", c);
             }
         }
     }
@@ -1084,9 +1091,9 @@ private:
                 if (indent_depth_ == 0 && !header_printed_) {
                     header_printed_ = true;
                     if (term_.color) {
-                        std::println("\n\033[1;32m◆ larness\033[0m");
+                        std::println(std::cout, "\n\033[1;32m◆ larness\033[0m");
                     } else {
-                        std::println("\n◆ larness");
+                        std::println(std::cout, "\n◆ larness");
                     }
                     at_line_start_ = true;
                 }
@@ -1125,7 +1132,7 @@ private:
                 if (!in_code_block_) {
                     // Opening fence
                     if (term_.color && (in_inline_code_ || in_bold_)) {
-                        std::print("\033[0m");
+                        std::print(std::cout, "\033[0m");
                     }
                     in_inline_code_ = false;
                     in_bold_ = false;
@@ -1134,15 +1141,15 @@ private:
                     const std::string_view lang = trim_sv(fence_lang_);
                     if (term_.color) {
                         if (lang.empty()) {
-                            std::println("{}  \033[2m│\033[0m", indent_str_);
+                            std::println(std::cout, "{}  \033[2m│\033[0m", indent_str_);
                         } else {
-                            std::println("{}  \033[2m│ {}\033[0m", indent_str_, lang);
+                            std::println(std::cout, "{}  \033[2m│ {}\033[0m", indent_str_, lang);
                         }
                     } else {
                         if (lang.empty()) {
-                            std::println("{}  │", indent_str_);
+                            std::println(std::cout, "{}  │", indent_str_);
                         } else {
-                            std::println("{}  │ {}", indent_str_, lang);
+                            std::println(std::cout, "{}  │ {}", indent_str_, lang);
                         }
                     }
                 } else {
@@ -1164,18 +1171,18 @@ private:
         if (at_line_start_) {
             if (in_code_block_) {
                 if (term_.color) {
-                    std::print("{}  \033[2m│ \033[0m", indent_str_);
+                    std::print(std::cout, "{}  \033[2m│ \033[0m", indent_str_);
                 } else {
-                    std::print("{}  │ ", indent_str_);
+                    std::print(std::cout, "{}  │ ", indent_str_);
                 }
             } else if (!indent_str_.empty()) {
-                std::print("{}", indent_str_);
+                std::print(std::cout, "{}", indent_str_);
             }
             at_line_start_ = false;
         }
 
         if (in_code_block_) {
-            std::print("{}", c);
+            std::print(std::cout, "{}", c);
             if (c == '\n') {
                 at_line_start_ = true;
                 fence_state_ = FenceState::LineStart;
@@ -1186,24 +1193,24 @@ private:
         if (c == '\n') {
             if (pending_star_) {
                 pending_star_ = false;
-                std::print("*");
+                std::print(std::cout, "*");
             }
             if (in_inline_code_) {
                 in_inline_code_ = false;
                 if (term_.color) {
-                    std::print("\033[0m");
+                    std::print(std::cout, "\033[0m");
                     if (in_bold_) {
-                        std::print("\033[1m");
+                        std::print(std::cout, "\033[1m");
                     }
                 }
             }
             if (prev_was_newline_ && in_bold_) {
                 in_bold_ = false;
                 if (term_.color) {
-                    std::print("\033[0m");
+                    std::print(std::cout, "\033[0m");
                 }
             }
-            std::print("\n");
+            std::print(std::cout, "\n");
             prev_was_newline_ = true;
             at_line_start_ = true;
             fence_state_ = FenceState::LineStart;
@@ -1217,7 +1224,7 @@ private:
                 pending_star_ = false;
                 in_bold_ = !in_bold_;
                 if (term_.color) {
-                    std::print("{}", in_bold_ ? "\033[1m" : "\033[0m");
+                    std::print(std::cout, "{}", in_bold_ ? "\033[1m" : "\033[0m");
                 }
             } else {
                 pending_star_ = true;
@@ -1227,28 +1234,28 @@ private:
 
         if (pending_star_) {
             pending_star_ = false;
-            std::print("*");
+            std::print(std::cout, "*");
         }
 
         if (c == '`') {
             if (!in_inline_code_) {
                 in_inline_code_ = true;
                 if (term_.color) {
-                    std::print("\033[36m");
+                    std::print(std::cout, "\033[36m");
                 }
             } else {
                 in_inline_code_ = false;
                 if (term_.color) {
-                    std::print("\033[0m");
+                    std::print(std::cout, "\033[0m");
                     if (in_bold_) {
-                        std::print("\033[1m");
+                        std::print(std::cout, "\033[1m");
                     }
                 }
             }
             return;
         }
 
-        std::print("{}", c);
+        std::print(std::cout, "{}", c);
     }
 
     void flush_pending_normal() {
@@ -1275,10 +1282,10 @@ private:
         if (pending_star_) {
             pending_star_ = false;
             if (at_line_start_ && !indent_str_.empty()) {
-                std::print("{}", indent_str_);
+                std::print(std::cout, "{}", indent_str_);
                 at_line_start_ = false;
             }
-            std::print("*");
+            std::print(std::cout, "*");
         }
     }
 
@@ -1330,11 +1337,13 @@ void print_turn_footer(
 
     if (term.color) {
         std::println(
+            std::cout,
             "  \033[2mctx\033[0m {} \033[2m· {:.1f} tok/s · {} {} · {}\033[0m",
             ctx_bar, tok_per_sec, touched_count, file_word, undo_str
         );
     } else {
         std::println(
+            std::cout,
             "  ctx {} · {:.1f} tok/s · {} {} · {}",
             ctx_bar, tok_per_sec, touched_count, file_word, undo_str
         );
@@ -1346,6 +1355,7 @@ void print_turn_footer(
     const std::string_view think_state = show_think ? "on" : "off";
     if (term.color) {
         std::println(
+            std::cout,
             "  \033[36m[Enter]\033[0m nvim  {}[u] undo\033[0m  {}[g] good\033[0m  "
             "\033[36m[r]\033[0m reset  \033[36m[t]\033[0m think:{}  "
             "\033[36m[s]\033[0m status  \033[36m[?]\033[0m help  \033[36m[q]\033[0m quit",
@@ -1355,6 +1365,7 @@ void print_turn_footer(
         );
     } else {
         std::println(
+            std::cout,
             "  [Enter] nvim  [u] undo  [g] good  [r] reset  [t] think:{}  [s] status  [?] help  [q] quit",
             think_state
         );
@@ -1469,6 +1480,7 @@ void print_help_bar() {
     const TermInfo term = query_term();
     if (term.color) {
         std::println(
+            std::cout,
             "  \033[1mlarness keys\033[0m: "
             "\033[36mEnter\033[0m open $EDITOR  "
             "\033[36mu\033[0m undo last turn  "
@@ -1483,6 +1495,7 @@ void print_help_bar() {
         );
     } else {
         std::println(
+            std::cout,
             "  larness keys: Enter open $EDITOR  u undo last turn  g mark good  r reset session\n"
             "                t toggle <think>  s status  ? help  q quit\n"
             "  slash commands inside $EDITOR: /undo /good /reset /status /help /quit"
@@ -1492,9 +1505,9 @@ void print_help_bar() {
 
 void print_info(std::string_view msg) {
     if (color_allowed_for_fd(STDOUT_FILENO)) {
-        std::println("  \033[36mℹ\033[0m {}", msg);
+        std::println(std::cout, "  \033[36mℹ\033[0m {}", msg);
     } else {
-        std::println("  ℹ {}", msg);
+        std::println(std::cout, "  ℹ {}", msg);
     }
 }
 

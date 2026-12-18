@@ -966,6 +966,80 @@ void test_frame_trace(TestRunner& t, const fs::path& work_dir, const fs::path& h
             "pop_trace after all frames popped returns empty FrameTrace");
 }
 
+void test_sys_sentinel(TestRunner& t) {
+    t.check(!sys::PROMPT_SENTINEL.empty() && sys::PROMPT_SENTINEL.contains("larness"),
+            "PROMPT_SENTINEL is non-empty and branded");
+
+    // 1. Multi-line prompt above sentinel, ignoring # comments above and all Markdown below.
+    {
+        const std::string buf = std::format(
+            "# Turn 3 · qwen2.5\n"
+            "  # indented comment above sentinel\n"
+            "\n"
+            "Inspect src/main.cpp\n"
+            "# mid-prompt comment should be skipped\n"
+            "and add unit tests.\n"
+            "\n"
+            "{}\n"
+            "# Turn 2\n"
+            "## User\n"
+            "Previous non-hash line below sentinel must be ignored!\n"
+            "Assistant reply without leading hash.\n",
+            sys::PROMPT_SENTINEL);
+
+        const std::string extracted = sys::extract_prompt_above_sentinel(buf);
+        t.check(extracted == "Inspect src/main.cpp\nand add unit tests.",
+                std::format("multi-line extraction above sentinel (got '{}')", extracted));
+    }
+
+    // 2. Preserves intentional blank lines inside multi-line prompt above sentinel.
+    {
+        const std::string buf = std::format(
+            "Paragraph one.\n"
+            "\n"
+            "Paragraph two.\n"
+            "{}\n"
+            "Ignored trailing text.\n",
+            sys::PROMPT_SENTINEL);
+        t.check(sys::extract_prompt_above_sentinel(buf) == "Paragraph one.\n\nParagraph two.",
+                "preserves blank line within multi-line prompt");
+    }
+
+    // 3. Empty or comment-only text above sentinel returns "".
+    {
+        t.check(sys::extract_prompt_above_sentinel("").empty(), "empty buffer returns empty");
+
+        const std::string only_sentinel = std::format("\n{}\nNon-comment line below\n", sys::PROMPT_SENTINEL);
+        t.check(sys::extract_prompt_above_sentinel(only_sentinel).empty(),
+                "empty above sentinel ignores non-comment conversation below");
+
+        const std::string comments_only = std::format(
+            "# comment line 1\n"
+            "   # indented comment 2\n"
+            "   \t  \n"
+            "{}\n"
+            "Below sentinel plain text\n",
+            sys::PROMPT_SENTINEL);
+        t.check(sys::extract_prompt_above_sentinel(comments_only).empty(),
+                "comment-only above sentinel returns empty");
+    }
+
+    // 4. Missing sentinel falls back to stripping # lines and trimming.
+    {
+        constexpr std::string_view no_sentinel =
+            "\n# header comment\n"
+            "  first line\n"
+            "# skipped line\n"
+            "second line  \n"
+            "  # trailing comment\n\n";
+        t.check(sys::extract_prompt_above_sentinel(no_sentinel) == "first line\nsecond line",
+                "missing sentinel strips # lines and trims");
+
+        t.check(sys::extract_prompt_above_sentinel("# only\n  # comments\n").empty(),
+                "missing sentinel with only comments returns empty");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -984,6 +1058,7 @@ int main() {
     runner.section("trace", [&](TestRunner& t) {
         test_frame_trace(t, env_guard.work_dir, env_guard.home_dir);
     });
+    runner.section("sys_sentinel", [&](TestRunner& t) { test_sys_sentinel(t); });
 
     std::println("Summary: {}/{} sections passed",
                  runner.total_sections - runner.failed_sections,

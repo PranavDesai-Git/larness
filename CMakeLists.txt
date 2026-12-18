@@ -136,3 +136,23 @@ target_link_libraries(larness_agent_tests PRIVATE
     larness_agent
 )
 add_test(NAME larness_agent_protocol_tests COMMAND larness_agent_tests)
+
+add_executable(larness_tui_tests
+    tests/test_tui.cpp
+)
+set_target_properties(larness_tui_tests PROPERTIES
+    CXX_STANDARD 26
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_MODULE_STD ON
+)
+target_compile_options(larness_tui_tests PRIVATE
+    -fcontracts
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+target_link_libraries(larness_tui_tests PRIVATE
+    larness_core
+)
+add_test(NAME larness_tui_render_tests COMMAND larness_tui_tests)
