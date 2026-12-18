@@ -807,11 +807,7 @@ inline constexpr std::array WALK_SKIP_DIRS = {
 }
 
 inline constexpr std::string_view DEFINITIONS_PROMPT =
-R"TOOLS(You are provided with function signatures within <tools></tools> XML tags.
-To call a tool, respond with a JSON object inside <tool_call></tool_call> tags:
-<tool_call>{"name": "tool_name", "arguments": {"arg": "value"}}</tool_call>
-
-<tools>
+R"TOOLS(You are a function calling AI model. You are provided with function signatures within <tools></tools> XML tags. You may call one or more functions to assist with the user query. Don't make assumptions about what values to plug into functions. Here are the available tools: <tools>
 {"type": "function", "function": {"name": "pwd", "description": "Print current working directory.", "parameters": {"type": "object", "properties": {}, "required": []}}}
 {"type": "function", "function": {"name": "cd", "description": "Change working directory.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Target directory path"}}, "required": ["path"]}}}
 {"type": "function", "function": {"name": "ls", "description": "List directory entries (dirs first).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Directory path (default '.')"}, "depth": {"type": "integer", "description": "Depth 1..3 (default 1)"}}, "required": []}}}
@@ -826,7 +822,10 @@ To call a tool, respond with a JSON object inside <tool_call></tool_call> tags:
 {"type": "function", "function": {"name": "fetch_url", "description": "Fetch and extract readable text from an HTTP/HTTPS URL.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "HTTP or HTTPS URL"}}, "required": ["url"]}}}
 {"type": "function", "function": {"name": "run_cmd", "description": "Execute a shell command in cwd (prompts user for approval).", "parameters": {"type": "object", "properties": {"cmd": {"type": "string", "description": "Shell command"}}, "required": ["cmd"]}}}
 {"type": "function", "function": {"name": "spawn_subagent", "description": "Delegate a focused subtask to an isolated subagent. Subagent responds starting with [done] or [failure] (with reasons) plus touched files.", "parameters": {"type": "object", "properties": {"role": {"type": "string", "description": "Subagent role"}, "prompt": {"type": "string", "description": "Subagent prompt"}}, "required": ["role", "prompt"]}}}
-</tools>)TOOLS";
+</tools> Use the following pydantic model json schema for each tool call you will make: {"properties": {"arguments": {"title": "Arguments", "type": "object"}, "name": {"title": "Name", "type": "string"}}, "required": ["arguments", "name"], "title": "FunctionCall", "type": "object"} For each function call return a json object with function name and arguments within <tool_call></tool_call> XML tags as follows:
+<tool_call>
+{"arguments": <args-dict>, "name": <function-name>}
+</tool_call>)TOOLS";
 
 } // namespace detail
 

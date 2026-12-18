@@ -465,6 +465,51 @@ std::string normalize_subagent_result(
     return out;
 }
 
+[[nodiscard]] bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty() || hay.size() < needle.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        if (starts_with_ci(hay.substr(i), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_plan_only_prompt(std::string_view p) noexcept {
+    return contains_ci(p, "just plan") || contains_ci(p, "dont do any work") ||
+           contains_ci(p, "don't do any work") || contains_ci(p, "only plan") ||
+           contains_ci(p, "do not execute");
+}
+
+[[nodiscard]] bool should_nudge_parent_tool_call(
+    std::string_view user_prompt,
+    std::string_view reply) noexcept
+{
+    if (is_plan_only_prompt(user_prompt)) {
+        return false;
+    }
+    const bool deferred_reply =
+        contains_ci(reply, "i will proceed") ||
+        contains_ci(reply, "i will now") ||
+        contains_ci(reply, "i'll now") ||
+        contains_ci(reply, "proceed with spawning") ||
+        contains_ci(reply, "here's a high-level overview") ||
+        contains_ci(reply, "let me know when") ||
+        contains_ci(reply, "i will keep you updated");
+    const bool action_prompt =
+        contains_ci(user_prompt, "go ahead") ||
+        contains_ci(user_prompt, "start spawning") ||
+        contains_ci(user_prompt, "spawn ") ||
+        contains_ci(user_prompt, "write ") ||
+        contains_ci(user_prompt, "edit ") ||
+        contains_ci(user_prompt, "create ") ||
+        contains_ci(user_prompt, "build ") ||
+        contains_ci(user_prompt, "fix ");
+    return deferred_reply || action_prompt;
+}
+
 } // namespace agent
 
 export namespace agent {
@@ -520,6 +565,7 @@ public:
         tui::print_user_prompt(user_prompt);
 
         std::string tool_trace;
+        bool nudged_action = false;
         for (std::size_t iter = 0; iter < cfg::MAX_TOOL_ITERS; ++iter) {
             if (sys::sigint_requested() || stoken.stop_requested()) {
                 return std::unexpected("Generation interrupted");
@@ -534,6 +580,17 @@ public:
             if (calls.empty()) {
                 if (sys::sigint_requested() || stoken.stop_requested()) {
                     return *reply_res;
+                }
+                if (!nudged_action && tool_trace.empty() && iter + 1 < cfg::MAX_TOOL_ITERS &&
+                    should_nudge_parent_tool_call(user_prompt, *reply_res))
+                {
+                    nudged_action = true;
+                    tui::print_warn("model described action without calling a tool; nudging...");
+                    session_.append_message(
+                        "user",
+                        "You responded in prose without calling any tool. Do NOT describe what you will do—"
+                        "emit a <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call> right now to execute the first concrete step.");
+                    continue;
                 }
                 // Only auto-record runs that actually exercised tools so zero-tool chat/hallucinations
                 // never pollute ~/.local/share/larness/runs.bin.
@@ -880,6 +937,23 @@ public:
                 continue;
             }
             if (msg.role == "user") {
+                const std::string_view trimmed = trim_ws(msg.content);
+                if (trimmed.starts_with("<tool_response>")) {
+                    std::string tool_name = "tool";
+                    std::string result_text;
+                    if (const auto parsed = parse_tool_response_payload(msg.content)) {
+                        tool_name = parsed->first;
+                        result_text = parsed->second;
+                    } else {
+                        result_text = std::string{trimmed};
+                    }
+                    const std::string truncated = truncate_utf8(trim_ws(result_text), 600);
+                    const std::string_view fence = truncated.contains("```") ? "~~~~" : "```";
+                    const std::string header = std::format("### tool: {}", tool_name);
+                    const std::string body = std::format("{}text\n{}\n{}", fence, truncated, fence);
+                    append_section(header, body);
+                    continue;
+                }
                 const std::string_view body = strip_past_runs_prefix(msg.content);
                 if (!body.empty()) {
                     append_section("## you", body);
@@ -976,8 +1050,8 @@ private:
             json::Value{exec_res ? *exec_res : std::format("error: {}", exec_res.error())});
 
         session.append_message(
-            "tool",
-            std::format("<tool_response>{}</tool_response>",
+            "user",
+            std::format("<tool_response>\n{}\n</tool_response>",
                         json::dump(json::Value{std::move(resp_obj)})));
 
         return exec_res;
