@@ -226,6 +226,36 @@ struct Context {
         llama_set_abort_callback(ctx_.get(), cb, user_data);
     }
 
+    [[nodiscard]] std::expected<std::size_t, std::string> save_seq_state(
+        std::string_view filepath,
+        std::span<const Token> tokens,
+        SeqId seq = 0) const pre(raw() != nullptr)
+    {
+        std::string path_str(filepath);
+        const std::size_t bytes_written = llama_state_seq_save_file(
+            ctx_.get(), path_str.c_str(), seq, tokens.data(), tokens.size());
+        if (bytes_written == 0) {
+            return std::unexpected(std::format("llama_state_seq_save_file failed for '{}'", filepath));
+        }
+        return bytes_written;
+    }
+
+    [[nodiscard]] std::expected<std::vector<Token>, std::string> load_seq_state(
+        std::string_view filepath,
+        SeqId seq = 0) pre(raw() != nullptr)
+    {
+        std::string path_str(filepath);
+        std::vector<Token> tokens(n_ctx());
+        std::size_t n_loaded = 0;
+        const std::size_t bytes_read = llama_state_seq_load_file(
+            ctx_.get(), path_str.c_str(), seq, tokens.data(), tokens.size(), &n_loaded);
+        if (bytes_read == 0 || n_loaded > tokens.size()) {
+            return std::unexpected(std::format("llama_state_seq_load_file failed for '{}'", filepath));
+        }
+        tokens.resize(n_loaded);
+        return tokens;
+    }
+
     llama_context* raw() const noexcept {
         return ctx_.get();
     }

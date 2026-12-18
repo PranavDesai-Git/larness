@@ -805,7 +805,7 @@ To call a tool, respond with a JSON object inside <tool_call></tool_call> tags:
 {"type": "function", "function": {"name": "web_search", "description": "Search the web via DuckDuckGo.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Search query"}}, "required": ["query"]}}}
 {"type": "function", "function": {"name": "fetch_url", "description": "Fetch and extract readable text from an HTTP/HTTPS URL.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "HTTP or HTTPS URL"}}, "required": ["url"]}}}
 {"type": "function", "function": {"name": "run_cmd", "description": "Execute a shell command in cwd (prompts user for approval).", "parameters": {"type": "object", "properties": {"cmd": {"type": "string", "description": "Shell command"}}, "required": ["cmd"]}}}
-{"type": "function", "function": {"name": "spawn_subagent", "description": "Delegate a focused subtask to a subagent.", "parameters": {"type": "object", "properties": {"role": {"type": "string", "description": "Subagent role"}, "prompt": {"type": "string", "description": "Subagent prompt"}}, "required": ["role", "prompt"]}}}
+{"type": "function", "function": {"name": "spawn_subagent", "description": "Delegate a focused subtask to an isolated subagent. Subagent responds starting with [done] or [failure] (with reasons) plus touched files.", "parameters": {"type": "object", "properties": {"role": {"type": "string", "description": "Subagent role"}, "prompt": {"type": "string", "description": "Subagent prompt"}}, "required": ["role", "prompt"]}}}
 </tools>)TOOLS";
 
 } // namespace detail
@@ -823,11 +823,58 @@ using SubagentFn = std::function_ref<
     return detail::DEFINITIONS_PROMPT;
 }
 
+struct FrameTrace {
+    std::vector<std::string> touched_files;
+    std::vector<std::string> cmds;
+
+    [[nodiscard]] std::string format_footer() const {
+        if (touched_files.empty() && cmds.empty()) {
+            return {};
+        }
+        std::string out;
+        if (!touched_files.empty()) {
+            out += "touched: ";
+            for (const auto [idx, f] : touched_files | std::views::enumerate) {
+                if (idx > 0) {
+                    out += ", ";
+                }
+                out += f;
+            }
+        }
+        if (!cmds.empty()) {
+            if (!out.empty()) {
+                out += " | ";
+            }
+            out += "cmds: ";
+            for (const auto [idx, c] : cmds | std::views::enumerate) {
+                if (idx > 0) {
+                    out += ", ";
+                }
+                out += c;
+            }
+        }
+        return out;
+    }
+};
+
 class Registry {
 public:
     explicit Registry(undo::TurnJournal& undo, sh::ShellRunner& shell) noexcept
         : undo_(undo)
         , shell_(shell) {}
+
+    void push_trace() {
+        traces_.emplace_back();
+    }
+
+    [[nodiscard]] FrameTrace pop_trace() {
+        if (traces_.empty()) {
+            return {};
+        }
+        FrameTrace top = std::move(traces_.back());
+        traces_.pop_back();
+        return top;
+    }
 
     [[nodiscard]] std::expected<std::string, std::string> execute(
         std::string_view name,
@@ -861,10 +908,22 @@ public:
             return detail::tool_read_file(cwd, args);
         }
         if (name == "write_file") {
-            return detail::tool_write_file(cwd, undo_, args);
+            auto res = detail::tool_write_file(cwd, undo_, args);
+            if (res && !traces_.empty()) {
+                if (auto p = args.get_str("path")) {
+                    record_touched(detail::resolve_path(cwd, *p).string());
+                }
+            }
+            return res;
         }
         if (name == "edit_file") {
-            return detail::tool_edit_file(cwd, undo_, args);
+            auto res = detail::tool_edit_file(cwd, undo_, args);
+            if (res && !traces_.empty()) {
+                if (auto p = args.get_str("path")) {
+                    record_touched(detail::resolve_path(cwd, *p).string());
+                }
+            }
+            return res;
         }
         if (name == "grep") {
             return detail::tool_grep(cwd, args);
@@ -873,7 +932,11 @@ public:
             return detail::tool_glob(cwd, args);
         }
         if (name == "write_artifact") {
-            return detail::tool_write_artifact(args);
+            auto res = detail::tool_write_artifact(args);
+            if (res && !traces_.empty()) {
+                record_touched(*res);
+            }
+            return res;
         }
         if (name == "web_search") {
             return detail::tool_web_search(args);
@@ -886,7 +949,11 @@ public:
         if (name == "run_cmd") {
             auto cmd = detail::req_str(args, "cmd");
             if (!cmd) return std::unexpected(std::move(cmd.error()));
-            return shell_.run_approved(*cmd, std::move(stoken));
+            auto res = shell_.run_approved(*cmd, std::move(stoken));
+            if (!traces_.empty()) {
+                record_cmd(*cmd, res);
+            }
+            return res;
         }
         if (name == "spawn_subagent") {
             auto role = detail::req_str(args, "role");
@@ -900,8 +967,69 @@ public:
     }
 
 private:
+    static constexpr std::size_t MAX_TRACE_CMDS = 12;
+    static constexpr std::size_t MAX_TRACE_CMD_LEN = 60;
+
+    void record_touched(std::string path) {
+        if (traces_.empty() || path.empty()) {
+            return;
+        }
+        auto& files = traces_.back().touched_files;
+        if (!std::ranges::contains(files, path)) {
+            files.push_back(std::move(path));
+        }
+    }
+
+    void record_cmd(std::string_view cmd, const std::expected<std::string, std::string>& res) {
+        if (traces_.empty()) {
+            return;
+        }
+        auto& cmds = traces_.back().cmds;
+        if (cmds.size() >= MAX_TRACE_CMDS) {
+            return;
+        }
+
+        std::string short_cmd;
+        short_cmd.reserve(std::min(cmd.size(), MAX_TRACE_CMD_LEN));
+        for (char c : cmd) {
+            if (short_cmd.size() >= MAX_TRACE_CMD_LEN) {
+                break;
+            }
+            short_cmd.push_back((c == '\n' || c == '\r') ? ' ' : c);
+        }
+        if (cmd.size() > MAX_TRACE_CMD_LEN) {
+            short_cmd.replace(MAX_TRACE_CMD_LEN - 3, 3, "...");
+        }
+
+        std::string status;
+        if (res) {
+            std::string_view first_line = *res;
+            if (const auto nl = first_line.find('\n'); nl != std::string_view::npos) {
+                first_line = first_line.substr(0, nl);
+            }
+            if (first_line.starts_with("exit_code=")) {
+                status = std::format("exit {}", first_line.substr(10));
+            } else if (first_line.starts_with("[exit ") && first_line.ends_with(']')) {
+                status = std::string(first_line.substr(1, first_line.size() - 2));
+            } else {
+                status = "ok";
+            }
+        } else {
+            const auto& err = res.error();
+            if (err.find("denied") != std::string::npos ||
+                err.find("disallowed") != std::string::npos) {
+                status = "denied";
+            } else {
+                status = "err";
+            }
+        }
+
+        cmds.push_back(std::format("{} ({})", short_cmd, status));
+    }
+
     undo::TurnJournal& undo_;
     sh::ShellRunner& shell_;
+    std::vector<FrameTrace> traces_;
 };
 
 } // namespace tools
