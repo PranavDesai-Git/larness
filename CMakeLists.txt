@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 4.0)
+set(CMAKE_EXPERIMENTAL_CXX_IMPORT_STD "d0edc3af-4c50-42ea-a356-e2862fe7a444")
+
+project(larness LANGUAGES C CXX)
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Build llama.cpp statically with native CPU SIMD (AVX2 / AVX_VNNI on i3-1215U)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+
+add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+find_package(CURL REQUIRED)
+
+add_executable(larness
+    src/main.cpp
+)
+
+target_sources(larness
+    PUBLIC
+        FILE_SET CXX_MODULES FILES
+            src/config.cppm
+)
+
+set_target_properties(larness PROPERTIES
+    CXX_STANDARD 26
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_MODULE_STD ON
+)
+
+target_compile_options(larness PRIVATE
+    -fcontracts
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+
+target_link_libraries(larness PRIVATE
+    llama
+    CURL::libcurl
+    stdc++exp
+)
